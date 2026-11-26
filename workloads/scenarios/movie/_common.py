@@ -7,7 +7,7 @@ from workloads.core.ucq_exec import single
 
 REPO = Path(__file__).resolve().parents[3]
 CURRENT_DIR = REPO / "workloads"  # config.yaml lives here
-DATASET_PATH = REPO / "data/movie"
+DATASET_PATH = REPO / "data/movie_sf_2000"
 # Engine / rowset GT for the plain filter queries (Q1/Q2) and the
 # aggregate branches (Q3/Q4/Q8 = official-Q2-rowset copies); set-verified
 # against the officials by data/movie/build_gt.py (11-20; Q2 byte diff =
