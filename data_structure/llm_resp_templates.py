@@ -40,6 +40,22 @@ class FeatureRefinementResponse(BaseModel):
     to_add: list[PopulationSpec]
     to_remove: list[str]
 
+
+class SemanticDedupResponse(BaseModel):
+    """Response model for cross-branch semantic dedup review.
+
+    ``groups`` lists target columns that extract the SAME semantic
+    concept; every listed column must appear in the reviewed pool.
+    """
+    groups: list[list[str]]
+
+    @field_validator("groups")
+    @classmethod
+    def drop_trivial_groups(cls, value):
+        """Keep only groups that actually merge two or more columns."""
+        return [group for group in value if isinstance(group, list)
+                and len(set(group)) > 1]
+
     @model_validator(mode="before")
     @classmethod
     def drop_unsupported_feature_types(cls, data):
