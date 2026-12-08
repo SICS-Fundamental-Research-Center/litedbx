@@ -5,6 +5,7 @@
 # pylint: disable=consider-using-generator,too-many-lines,too-many-statements
 """Query rewrite, execution, and incremental evaluation helpers."""
 
+import json
 import logging
 import math
 import os
@@ -24,10 +25,9 @@ from workloads.core.rewrite_candidates import (
     RewriteCandidate,
     build_forest_configs,
     build_rewrite_candidates,
-    select_candidate_index,
     select_forest_config,
 )
-from workloads.core.semantic_features import feature_key, predicate_key
+from workloads.core.semantic_features import predicate_key  # noqa: F401  (kept: shared identity helper, used by drivers)
 from workloads.utils import (
     apply_rules,
     clf_to_rules,
@@ -104,7 +104,7 @@ class QueryExecution:
         )
         candidates = build_rewrite_candidates(
             feature_count=len(self.data_manager.trimmed_feature_names),
-            minimum_feature_count=self._minimum_required_feature_count(),
+            minimum_feature_count=1,
             include_external_only=bool(
                 self.data_manager.complete_dataset.base_features
             ),
@@ -155,6 +155,9 @@ class QueryExecution:
 
         best_results = self._compose_best_per_query(
             execution_trace, candidates, best_query_metric)
+        self._dump_selection_matrix(
+            execution_trace, candidates, best_results, best_query_metric
+        )
         execution_trace[len(execution_trace)] = best_results
         for q_name in self.queries:
             self.data_manager.rewrite_rules[q_name] = {
@@ -172,30 +175,6 @@ class QueryExecution:
                 best_results["L_static"][q_name],
             )
         return best_results, execution_trace
-
-    def _minimum_required_feature_count(self) -> int:
-        """Keep every query's direct semantic predicate in each rewrite."""
-        required_keys = {
-            predicate_key(predicate)
-            for query in self.queries.values()
-            for predicate in query.Ps
-        }
-        required_names = {
-            spec.target_col
-            for feature_space in self.data_manager.enriched_features.values()
-            for spec in feature_space
-            if feature_key(spec) in required_keys
-        }
-        required_positions = [
-            index
-            for index, name in enumerate(
-                self.data_manager.trimmed_feature_names
-            )
-            if name in required_names
-        ]
-        if len(required_positions) != len(required_names):
-            raise ValueError("Required semantic features were not selected.")
-        return max(required_positions, default=-1) + 1
 
     def _pure_structural_passthrough_labels(
         self, q_name: str, stream_indices: range
@@ -266,28 +245,264 @@ class QueryExecution:
             "total_size": stream_stat["total_size"],
         }
 
+    def _candidate_feature_set(
+        self, execution_trace: dict, index: int, q_name: str
+    ) -> set[str]:
+        return set(execution_trace[index]["features"][q_name])
+
+    def _selection_key(self, execution_trace, metric: str, q_name: str):
+        """Per-query argmin key over feasible candidates.
+
+        Primary term is always the selection metric. On exact score
+        ties, prefer the candidate whose active attributes carry more
+        cross-branch vote ballots — the same votes that rank the voting
+        arm  — falling back to the deeper
+        prefix. Missing ballots (e.g. replay against pre-change
+        checkpoints) degrade to the plain (metric, -index) key once.
+        """
+        votes = self.data_manager.feature_votes
+        if votes:
+            def key(index: int) -> tuple:
+                share = sum(
+                    votes.get(name, 0)
+                    for name in self._candidate_feature_set(
+                        execution_trace, index, q_name
+                    )
+                )
+                return (
+                    execution_trace[index][metric][q_name],
+                    -1 * share,
+                    -1 * index,
+                )
+        else:
+            logger.warning(
+                "Query %s: feature_votes unavailable; tie-break "
+                "degrades to (metric, -index).",
+                q_name,
+            )
+
+            def key(index: int) -> tuple:
+                return (
+                    execution_trace[index][metric][q_name],
+                    -1 * index,
+                )
+        return key
+
+    def _caliber_a_indices(
+        self,
+        execution_trace: dict,
+        candidates: list[RewriteCandidate],
+        q_name: str,
+    ) -> list[int]:
+        """Caliber-A feasible candidates: the
+        query's active features must stay within the first
+        ``per_query_budget`` of its window into the pool ranking."""
+        windows = self.data_manager.per_query_trimmed_names or {}
+        window = windows.get(q_name)
+        if window is None:
+            return list(range(len(candidates)))
+        cap = self.data_manager.selection_mode.get("per_query_budget")
+        allowed = set(window) if cap is None else set(window[:cap])
+        feasible = [
+            index
+            for index in range(len(candidates))
+            if self._candidate_feature_set(
+                execution_trace, index, q_name
+            )
+            <= allowed
+        ]
+        if self.queries[q_name].Ps:
+            non_empty = [
+                index
+                for index in feasible
+                if self._candidate_feature_set(
+                    execution_trace, index, q_name
+                )
+            ]
+            if non_empty:
+                feasible = non_empty
+            else:
+                logger.warning(
+                    "Query %s: every feasible candidate has empty "
+                    "active features; keeping the raw window filter.",
+                    q_name,
+                )
+        return feasible
+
     def _compose_best_per_query(
         self,
         execution_trace: dict,
         candidates: list[RewriteCandidate],
         metric: str = "L_static",
     ) -> dict:
-        """Compose the minimum-static-loss candidate for each query."""
+        """Compose each query's deployed rewrite per the selection mode.
+
+        - ``quality`` (default): caliber A — per-query argmin over the
+          candidates whose active features fit inside the query's capped
+          window into the shared pool ranking.
+        - ``single_k``: every query deploys the SAME prefix of length k
+          (voting arm: shared ranking, cutoff first ``k`` features).
+        """
         composite = self._init_execution_results()
-        for q_name in self.queries:
-            best_index = select_candidate_index(
-                candidates=candidates,
-                estimated_losses=[
-                    execution_trace[index][metric][q_name]
-                    for index in range(len(candidates))
-                ],
+        mode = self.data_manager.selection_mode.get("mode", "quality")
+        single_k = self.data_manager.selection_mode.get("single_k")
+        if mode == "single_k" and single_k is not None:
+            # Alias collapsing can shorten the ranking below b_se * n;
+            # the deepest available prefix stands in for deeper cutoffs.
+            single_k = min(
+                single_k, len(self.data_manager.trimmed_feature_names)
             )
+        for q_name in self.queries:
+            if mode == "single_k" and single_k is not None:
+                best_index = next(
+                    index
+                    for index, candidate in enumerate(candidates)
+                    if candidate.kind == "expanded_forest"
+                    and candidate.feature_count == single_k
+                )
+            else:
+                feasible = self._caliber_a_indices(
+                    execution_trace, candidates, q_name
+                )
+                if not feasible:
+                    feasible = [len(candidates) - 1]
+                best_index = min(
+                    feasible,
+                    key=self._selection_key(
+                        execution_trace, metric, q_name
+                    ),
+                )
             best = execution_trace[best_index]
             self._record_execution_results(composite, q_name, best[q_name])
         composite["L_avg"] = sum(composite["L_static"].values()) / len(
             self.queries
         )
         return composite
+
+    _MATRIX_METRICS = ("precision", "recall", "f1", "err", "tp", "fp", "fn")
+
+    # The certificate probe re-runs rewrite selection on its own (split)
+    # annotations; its matrix must not clobber the live run's record.
+    matrix_name_suffix: str = ""
+
+    def _dump_selection_matrix(
+        self,
+        execution_trace: dict,
+        candidates: list[RewriteCandidate],
+        best_results: dict,
+        metric: str,
+    ) -> None:
+        """Persist the per-(prefix, query) evaluation matrix plus the
+        caliber derivations (user order 2026-12-02, for the 12-03
+        coauthor discussion on paper-vs-engine selection semantics).
+
+        Raw cells stay primary; the derivations are conveniences:
+        - caliber A: per-query window-capped argmin (deployed quality arm)
+        - caliber B workload: one shared prefix length, workload-level
+          argmin of the mean static loss (paper alg:SEQR form)
+        - caliber B per-query: shared prefixes, per-query argmin (the
+          pre-2026-12-02 engine behavior)
+        """
+        n_candidates = len(candidates)
+        cells = []
+        for index in range(n_candidates):
+            candidate = candidates[index]
+            record = execution_trace[index]
+            per_query = {}
+            for q_name in self.queries:
+                trans_eval = record["trans_eval"].get(q_name, {})
+                per_query[q_name] = {
+                    metric_name: trans_eval.get(metric_name)
+                    for metric_name in self._MATRIX_METRICS
+                }
+                per_query[q_name].update(
+                    {
+                        "L_static": record["L_static"].get(q_name),
+                        "L_subj": record["L_subj"].get(q_name),
+                        "L_obj": record["L_obj"].get(q_name),
+                        "features": list(
+                            record["features"].get(q_name, [])
+                        ),
+                    }
+                )
+            cells.append(
+                {
+                    "index": index,
+                    "k": candidate.feature_count,
+                    "kind": candidate.kind,
+                    "L_avg": record.get("L_avg"),
+                    "queries": per_query,
+                }
+            )
+
+        expanded = [
+            cell
+            for cell in cells
+            if cell["kind"] == "expanded_forest"
+        ]
+        workload_best = min(
+            expanded,
+            key=lambda cell: (cell["L_avg"], -1 * cell["k"]),
+        )
+        caliber_b_workload = {
+            "k": workload_best["k"],
+            "L_avg": workload_best["L_avg"],
+            "f1": {
+                q_name: workload_best["queries"][q_name]["f1"]
+                for q_name in self.queries
+            },
+        }
+        caliber_b_per_query = {}
+        for q_name in self.queries:
+            best = min(
+                expanded,
+                key=lambda cell: (
+                    cell["queries"][q_name]["L_static"],
+                    -1 * cell["k"],
+                ),
+            )
+            caliber_b_per_query[q_name] = {
+                "k": best["k"],
+                "L_static": best["queries"][q_name]["L_static"],
+                "f1": best["queries"][q_name]["f1"],
+                "features": best["queries"][q_name]["features"],
+            }
+        caliber_a = {
+            q_name: {
+                "deployed_features": list(
+                    best_results["features"][q_name]
+                ),
+                "L_static": best_results["L_static"][q_name],
+                "f1": best_results["trans_eval"][q_name].get("f1"),
+            }
+            for q_name in self.queries
+        }
+
+        matrix = {
+            "pool_order": list(self.data_manager.trimmed_feature_names),
+            "windows": self.data_manager.per_query_trimmed_names,
+            "voting_ranking": self.data_manager.voting_feature_names,
+            "selection_mode": dict(self.data_manager.selection_mode),
+            "cells": cells,
+            "derivations": {
+                "caliber_a_deployed": caliber_a,
+                "caliber_b_workload": caliber_b_workload,
+                "caliber_b_per_query": caliber_b_per_query,
+            },
+        }
+        matrix_path = (
+            self.data_manager.ckpt_path
+            / f"selection_matrix{self.matrix_name_suffix}.json"
+        )
+        matrix_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(matrix_path, "w") as matrix_file:
+            json.dump(matrix, matrix_file, indent=2, default=str)
+        logger.info(
+            "Selection matrix (%s candidates x %s queries) written to %s.",
+            len(cells),
+            len(self.queries),
+            matrix_path,
+        )
 
     def _init_execution_results(self) -> dict[str, Any]:
         stats = [
@@ -473,14 +688,33 @@ class QueryExecution:
     def _active_external_features(
         self, q_name: str, candidate: RewriteCandidate
     ) -> list[str]:
-        """Resolve materialized features used by one candidate."""
+        """Resolve materialized features used by one candidate.
+
+        Window entries that sit outside the trimmed pool ride along at
+        every prefix: a floor-fallback label (feature_selection
+        empty-window floor) is in the branch's window but not in the
+        pool, where it ranks at importance zero (one-class coreset) and
+        survives the ``b_se * n`` cut only by draw order. Filtering
+        actives by pool membership alone made that floor rescue dead
+        code on the unlucky draws (medical Q7__txt s106: the label was
+        materialized from the store onto all 1180 remaining rows, yet
+        resolved to zero active features and the rewrite collapsed to a
+        base-feature rule firing on the 20-row coreset). Normal-path
+        windows are pool subsets by construction, so this union only
+        ever adds the branch's own floor label -- constant across
+        prefixes, already materialized, no extraction cost.
+        """
         enriched = self.data_manager.enriched_features[q_name]
         feature_count = candidate.feature_count or 0
+        allowed = set(self.data_manager.trimmed_feature_names[:feature_count])
+        window = self.data_manager.per_query_trimmed_names or {}
+        allowed.update(
+            name
+            for name in window.get(q_name, [])
+            if name not in self.data_manager.trimmed_feature_names
+        )
         return [
-            spec.target_col
-            for spec in enriched
-            if spec.target_col
-            in self.data_manager.trimmed_feature_names[:feature_count]
+            spec.target_col for spec in enriched if spec.target_col in allowed
         ]
 
     @staticmethod
@@ -635,10 +869,19 @@ class QueryExecution:
                 print(pred_eval_results)
                 print("=" * 30)
                 continue
+            # Same window-rides-along rule as _active_external_features:
+            # floor-fallback labels sit in the window but outside the
+            # trimmed pool and must stay resolvable here too.
+            window = self.data_manager.per_query_trimmed_names or {}
             active_external_features = [
                 spec.target_col
                 for spec in self.data_manager.enriched_features[q_name]
                 if spec.target_col in self.data_manager.trimmed_feature_names
+                or (
+                    spec.target_col in window.get(q_name, [])
+                    and spec.target_col
+                    not in self.data_manager.trimmed_feature_names
+                )
             ]
             test_X = self.data_manager.sigma_satisfied_data[0][q_name][
                 "ldb_data"
