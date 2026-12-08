@@ -23,6 +23,7 @@ from .annotation_sampling import (
 from .annotation_sampling import (
     select_annotation_sample as _select_annotation_sample,
 )
+from .feature_store import FeatureStore
 from .ldb_data import LdbData
 from .llm_resp_templates import PopulationSpec
 from .sem_query import SemCQ
@@ -312,6 +313,7 @@ class CoresetStore(dict[str, CoresetRecord]):
         tag: str = "",
         enable_cache: bool = True,
         is_remote: bool = False,
+        feature_store: "FeatureStore | None" = None,
     ) -> dict:
         """Synchronize enriched features for one query coreset."""
         ckpt_path = ckpt_root / q_name / f"coreset_{tag}.csv"
@@ -366,6 +368,7 @@ class CoresetStore(dict[str, CoresetRecord]):
             enriched_features=enriched_features[q_name],
             llm_client=llm_client,
             is_remote=is_remote,
+            feature_store=feature_store,
         )
 
         if enable_cache:
