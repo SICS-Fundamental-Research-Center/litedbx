@@ -15,6 +15,7 @@ from data_structure import (
     FeatureRefinementResponse,
     LdbDataManager,
     PopulationSpec,
+    SemanticDedupResponse,
     SemCQ,
 )
 from llm import PROMPTS, LdbLLMClient
@@ -24,8 +25,16 @@ from workloads.utils import (
     encode_features,
 )
 
-from .feature_selection import select_feature_groups
-from .semantic_features import ensure_semantic_features, required_feature_keys
+from .feature_selection import (
+    _feature_names,
+    select_feature_groups_global_pooled,
+)
+from .semantic_features import (
+    budget_feature_key,
+    ensure_semantic_features,
+    feature_key,
+    required_feature_keys,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +51,6 @@ class FeaturePipeline:
         ckpt_path: Path,
         llm_client: LdbLLMClient,
         usage_statistics: list[dict[str, Any]],
-        random_seed: int,
         b_lab: int,
         b_se: int,
         b_fs: int,
@@ -54,7 +62,6 @@ class FeaturePipeline:
         self.CKPT_path = ckpt_path
         self.llm_client = llm_client
         self.usage_statistics = usage_statistics
-        self.random_seed = random_seed
         self.b_lab = b_lab
         self.b_se = b_se
         self.b_fs = b_fs
@@ -211,6 +218,357 @@ class FeaturePipeline:
             self.update_statistics("materialize_labeled_full", stat)
             self.llm_client.reset_usage_statistics()
 
+    # ------------------------------------------------------------------
+    # Cross-branch semantic dedup
+    # ------------------------------------------------------------------
+
+    _DEDUP_CLUSTER_CHUNK = 12
+
+    @staticmethod
+    def _is_predicate_label(target_col: str) -> bool:
+        """Sigma predicate-label features (engine-generated hash names).
+
+        These columns are populated by the predicate annotation pipeline,
+        NOT by feature extraction — their values live on a different
+        (often weaker) pipeline than proposed features, so they must
+        never be merged with (or absorb) a proposed feature of the same
+        concept.
+        """
+        return target_col.startswith("llm_label_semantic_")
+
+    @staticmethod
+    def _canonical_target(targets: list[str]) -> str:
+        """Pick the canonical column for a merge group.
+
+        Lexicographically smallest name keeps the choice seed-stable.
+        (Predicate-label columns never reach this function — they are
+        excluded from dedup entirely.)
+        """
+        return min(targets)
+
+    def _dedup_pool_fingerprint(
+        self, pool: dict[tuple, list[PopulationSpec]]
+    ) -> str:
+        """Fingerprint the reviewed pool plus the inference stack."""
+        payload = {
+            "features": [
+                {
+                    "key": list(key),
+                    "targets": sorted(spec.target_col for spec in specs),
+                    "source_col": specs[0].source_col,
+                    "prompt": specs[0].prompt,
+                    "feature_type": specs[0].feature_type,
+                }
+                for key, specs in sorted(
+                    pool.items(), key=lambda item: sorted(map(str, item[0]))
+                )
+            ],
+            "models": self.llm_client.config.get("REMOTE_MODELS", {}),
+            "inference": {
+                key: self.llm_client.config.get(key)
+                for key in (
+                    "max_tokens",
+                    "top_p",
+                    "temperature",
+                    "random_seed",
+                )
+            },
+        }
+        serialized = json.dumps(payload, sort_keys=True, default=str)
+        return hashlib.sha1(serialized.encode("utf-8")).hexdigest()
+
+    def _build_dedup_review_prompt(
+        self,
+        source_col: str,
+        feature_type: str,
+        entries: list[dict[str, str]],
+    ) -> str:
+        lines = "\n".join(
+            f"- target_col={entry['target_col']} "
+            f"source_col={entry['source_col']} "
+            f"type={entry['feature_type']} prompt=<{entry['prompt']}>"
+            for entry in entries
+        )
+        return (
+            "You are reviewing the candidate semantic features proposed "
+            "independently for the queries of one workload. Because each "
+            "query proposed features on its own, the SAME concept may "
+            "appear more than once with slightly different wordings.\n\n"
+            f"All features below read the same source column "
+            f"'{source_col}' and share the feature type "
+            f"'{feature_type}':\n{lines}\n\n"
+            "Decide which entries extract the SAME semantic concept — "
+            "the same information about a row — and differ only in "
+            "wording. Do NOT merge features that capture different "
+            "aspects, scopes, or thresholds of a concept; a stricter "
+            "variant (e.g. 'romantic comedy' vs 'comedy') is a different "
+            "feature. When in doubt, keep features separate.\n\n"
+            "Return groups of target_col values to merge; every group "
+            "must list two or more target_col values that all appear in "
+            "the list above. Return an empty list when no two features "
+            "are the same concept."
+        )
+
+    async def dedup_feature_space_across_branches(self) -> dict:
+        """Merge same-concept features across branches before trimming.
+
+        Literal identity ((source_col, normalized prompt, type) hashing)
+        already unifies verbatim duplicates, so this pass only reviews
+        same-source clusters that literal hashing cannot see. One LLM
+        review per cluster merges slightly-different wordings of the
+        same concept onto one canonical target column. Must run after
+        every branch materialized its coreset candidates and BEFORE
+        rank-and-trim, so the final full materialization never pays for
+        a duplicate.
+        """
+        enriched = self.data_manager.enriched_features
+        usage_statistics = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "prompt_cost": 0.0,
+            "completion_cost": 0.0,
+            "total_cost": 0.0,
+        }
+
+        # Step 1 — literal merge groups: same feature_key, several names.
+        # Predicate-label columns are excluded from dedup entirely: they
+        # may describe the same concept as a proposal, but their values
+        # come from the predicate pipeline — merging in either direction
+        # silently swaps a strong extraction for a weak label (or breaks
+        # the predicate's own feature), so both must coexist.
+        pool: dict[tuple, list[PopulationSpec]] = {}
+        for feature_space in enriched.values():
+            for spec in feature_space:
+                if self._is_predicate_label(spec.target_col):
+                    continue
+                pool.setdefault(feature_key(spec), []).append(spec)
+        before_targets = {
+            spec.target_col
+            for specs in pool.values()
+            for spec in specs
+        }
+        literal_merge_map: dict[str, str] = {}
+        canonical_specs: dict[str, PopulationSpec] = {}
+        for specs in pool.values():
+            targets = list(
+                dict.fromkeys(spec.target_col for spec in specs)
+            )
+            canonical = self._canonical_target(targets)
+            canonical_specs[canonical] = next(
+                spec for spec in specs if spec.target_col == canonical
+            )
+            for target in targets:
+                if target != canonical:
+                    literal_merge_map[target] = canonical
+
+        # Step 2 — semantic review over same-source clusters that remain
+        # distinct after the literal pass. Cached by pool fingerprint.
+        clusters: dict[tuple[str, str], list[PopulationSpec]] = {}
+        for specs in pool.values():
+            representative = specs[0]
+            clusters.setdefault(
+                (
+                    representative.source_col,
+                    representative.feature_type,
+                ),
+                [],
+            ).append(representative)
+        fingerprint = self._dedup_pool_fingerprint(pool)
+        cache_path = self.CKPT_path / "dedup_cache" / f"{fingerprint}.json"
+        # Read the fingerprint cache even when this pipeline disables
+        # caching (the certificate probe): the fingerprint pins pool +
+        # models + inference params, so a hit is always this pool's
+        # review — reusing it guarantees the probe applies the SAME
+        # merge map as the live run instead of re-rolling the review.
+        if cache_path.exists():
+            with open(cache_path) as cache_file:
+                cached = json.load(cache_file)
+            semantic_groups = cached["groups"]
+        else:
+            semantic_groups = []
+            for (source_col, feature_type), members in sorted(
+                clusters.items()
+            ):
+                if len(members) < 2:
+                    continue
+                entries = [
+                    {
+                        "target_col": spec.target_col,
+                        "source_col": spec.source_col,
+                        "feature_type": spec.feature_type,
+                        "prompt": spec.prompt,
+                    }
+                    for spec in members
+                ]
+                for start in range(0, len(entries), self._DEDUP_CLUSTER_CHUNK):
+                    chunk = entries[start : start + self._DEDUP_CLUSTER_CHUNK]
+                    if len(chunk) < 2:
+                        continue
+                    response = cast(
+                        SemanticDedupResponse,
+                        self.llm_client.invoke(
+                            modality="Text",
+                            is_remote=True,
+                            prompt=self._build_dedup_review_prompt(
+                                source_col, feature_type, chunk
+                            ),
+                            response_model=SemanticDedupResponse,
+                        ),
+                    )
+                    for key, value in (
+                        self.llm_client.get_usage_statistics().items()
+                    ):
+                        usage_statistics[key] += value
+                    self.llm_client.reset_usage_statistics()
+                    known = {entry["target_col"] for entry in chunk}
+                    semantic_groups.extend(
+                        group
+                        for group in response.groups
+                        if set(group) <= known
+                    )
+            if self.enable_cache:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(cache_path, "w") as cache_file:
+                    json.dump({"groups": semantic_groups}, cache_file)
+        self.update_statistics("feature_space_dedup", usage_statistics)
+
+        merge_map = dict(literal_merge_map)
+        for group in semantic_groups:
+            canonical = self._canonical_target(group)
+            # Group members passed the `set(group) <= known` filter, so
+            # the canonical target always has a spec in the pool — a
+            # missing match is an invariant break and must crash loudly,
+            # never seed canonical_specs with None (Step 3 would then
+            # deploy a None spec instead of falling back).
+            if canonical not in canonical_specs:
+                canonical_specs[canonical] = next(
+                    spec
+                    for specs in pool.values()
+                    for spec in specs
+                    if spec.target_col == canonical
+                )
+            for target in group:
+                if target != canonical:
+                    merge_map[target] = canonical
+
+        # Step 3 — rewrite every branch's feature space onto canonical
+        # names, materializing the canonical column where a branch only
+        # proposed a merged alias.
+        if merge_map:
+            for q_name, feature_space in enriched.items():
+                rewritten: dict[str, PopulationSpec] = {}
+                for spec in feature_space:
+                    canonical = merge_map.get(
+                        spec.target_col, spec.target_col
+                    )
+                    rewritten[canonical] = canonical_specs.get(
+                        canonical, spec
+                    )
+                enriched[q_name] = list(rewritten.values())
+            for q_name in self.data_manager.coresets:
+                await self.data_manager.sync_coreset_features(
+                    q_name, tag="dedup", enable_cache=self.enable_cache
+                )
+
+        after_targets = {
+            spec.target_col
+            for feature_space in enriched.values()
+            for spec in feature_space
+        }
+        report = {
+            "before_unique_targets": len(before_targets),
+            "after_unique_targets": len(after_targets),
+            "literal_merges": len(literal_merge_map),
+            "semantic_merges": len(merge_map) - len(literal_merge_map),
+            "merge_map": merge_map,
+            "semantic_groups": semantic_groups,
+        }
+        with open(self.CKPT_path / "dedup_report.json", "w") as report_file:
+            json.dump(report, report_file, indent=2)
+        logger.info(
+            "Cross-branch dedup: %s -> %s unique features "
+            "(%s literal, %s semantic merges).",
+            report["before_unique_targets"],
+            report["after_unique_targets"],
+            report["literal_merges"],
+            report["semantic_merges"],
+        )
+        return report
+
+    def _voting_pool_ranking(
+        self,
+        features_by_query: dict[str, list[PopulationSpec]],
+        importance_by_query: dict[str, dict[str, float]],
+        required_exact_keys: set,
+    ) -> list[str]:
+        """Rank the pooled features by cross-branch votes (user order
+        2026-12-02): every branch votes for its own top-``b_se`` logical
+        features by importance; features rank by (votes, mean normalized
+        importance among voters, mean raw importance among voters). This
+        is the R1.D1.1 counting rule, applied once for a fixed per-branch
+        ballot of ``b_se`` — the cutoff (first ``b_se * t``) varies later,
+        the ranking does not.
+        """
+        specs_by_key: dict[tuple, list[PopulationSpec]] = {}
+        raw_by_query: dict[str, dict[tuple, float]] = {}
+        normalized_by_query: dict[str, dict[tuple, float]] = {}
+        for q_name, feature_space in features_by_query.items():
+            raw: dict[tuple, float] = {}
+            for spec in feature_space:
+                key = budget_feature_key(spec, required_exact_keys)
+                specs_by_key.setdefault(key, []).append(spec)
+                raw[key] = max(
+                    raw.get(key, 0.0),
+                    importance_by_query[q_name].get(spec.target_col, 0.0),
+                )
+            raw_by_query[q_name] = raw
+            branch_max = max(raw.values(), default=0.0)
+            normalized_by_query[q_name] = (
+                {key: value / branch_max for key, value in raw.items()}
+                if branch_max > 0
+                else dict.fromkeys(raw, 0.0)
+            )
+
+        votes: dict[tuple, int] = dict.fromkeys(specs_by_key, 0)
+        voters: dict[tuple, list[str]] = {key: [] for key in specs_by_key}
+        for q_name, raw in raw_by_query.items():
+            own = [key for key, value in raw.items() if value > 0.0]
+            own.sort(key=lambda key: (-raw[key], str(key)))
+            for key in own[: self.b_se]:
+                votes[key] += 1
+                voters[key].append(q_name)
+
+        def rank_key(key: tuple) -> tuple:
+            mean_norm = (
+                sum(
+                    normalized_by_query[q][key]
+                    for q in voters[key]
+                )
+                / len(voters[key])
+                if voters[key]
+                else 0.0
+            )
+            mean_raw = (
+                sum(raw_by_query[q][key] for q in voters[key])
+                / len(voters[key])
+                if voters[key]
+                else 0.0
+            )
+            return (-votes[key], -mean_norm, -mean_raw, str(key))
+
+        ranked_keys = sorted(specs_by_key, key=rank_key)
+        # Persist the ballots by feature name:
+        # the tie-break sharing metric consumes the same votes that
+        # rank the voting arm, so "greater sharing" and the voting
+        # baseline share one notion of cross-branch popularity.
+        self.data_manager.feature_votes = {
+            spec.target_col: votes[key]
+            for key in specs_by_key
+            for spec in specs_by_key[key]
+        }
+        return _feature_names(ranked_keys, specs_by_key)
+
     async def rank_and_trim_feature_space(self) -> None:
         ckpt_path = self.CKPT_path / "ranked_feature_space.json"
 
@@ -237,27 +595,97 @@ class FeaturePipeline:
                 ).itertuples(index=False)
             )
 
-        selection = select_feature_groups(
+        # Global pooled trim: one workload-wide
+        # ranking under a pooled budget of b_se * n_branches; each branch
+        # then keeps a relevance window into the pooled ranking, and the
+        # rewrite enumerates at most b_se prefixes inside its window.
+        pool_budget = self.b_se * len(self.data_manager.enriched_features)
+        selection = select_feature_groups_global_pooled(
             features_by_query=self.data_manager.enriched_features,
             importance_by_query=importance_by_query,
             required_exact_keys=required_feature_keys(self.queries),
-            budget=self.b_se,
+            pool_budget=pool_budget,
+            per_query_budget=self.b_se,
+        )
+        voting_ranking = self._voting_pool_ranking(
+            features_by_query=self.data_manager.enriched_features,
+            importance_by_query=importance_by_query,
+            required_exact_keys=required_feature_keys(self.queries),
         )
         logger.info(
-            "Selected %s logical external features "
-            "(%s materialized aliases): %s",
+            "Pooled trim: %s logical features in the shared pool "
+            "(budget b_se*%s=%s); per-query windows: %s",
             len(selection.selected_keys),
-            len(selection.selected_feature_names),
-            selection.selected_feature_names,
+            len(self.data_manager.enriched_features),
+            pool_budget,
+            {
+                q_name: len(window)
+                for q_name, window in selection.windows_by_query.items()
+            },
         )
         if self.enable_cache:
             with open(ckpt_path, "w") as f:
-                json.dump(selection.ranked_feature_names, f, indent=2)
+                json.dump(
+                    {
+                        "pool_ranking": selection.ranked_feature_names,
+                        "pool": selection.selected_feature_names,
+                        "windows": selection.windows_by_query,
+                        "voting_ranking": voting_ranking,
+                        "feature_votes": self.data_manager.feature_votes,
+                    },
+                    f,
+                    indent=2,
+                )
+        self.data_manager.voting_feature_names = list(voting_ranking)
 
-        self.data_manager.trimmed_feature_names = (
-            selection.selected_feature_names
-        )
-        self.data_manager.enriched_features = selection.features_by_query
+        self.data_manager.selection_mode["per_query_budget"] = self.b_se
+        if getattr(self, "selection_order", "quality") == "voting":
+            # Voting arm: the SAME pool as the
+            # quality arm, re-ordered by cross-branch votes; every query
+            # deploys one shared prefix cutoff, so the per-query tables
+            # keep every pool feature the branch owns (no windowing) and
+            # each prefix activates its own subset.
+            pool_members = set(selection.selected_feature_names)
+            self.data_manager.trimmed_feature_names = [
+                name
+                for name in voting_ranking
+                if name in pool_members
+            ]
+            pool_key_set = set(selection.selected_keys)
+            required_keys = required_feature_keys(self.queries)
+            self.data_manager.enriched_features = {
+                q_name: [
+                    spec
+                    for spec in feature_space
+                    if budget_feature_key(spec, required_keys)
+                    in pool_key_set
+                ]
+                for q_name, feature_space
+                in self.data_manager.enriched_features.items()
+            }
+            own_names = {
+                q_name: {spec.target_col for spec in specs}
+                for q_name, specs
+                in self.data_manager.enriched_features.items()
+            }
+            self.data_manager.per_query_trimmed_names = {
+                q_name: [
+                    name
+                    for name in self.data_manager.trimmed_feature_names
+                    if name in own
+                ]
+                for q_name, own in own_names.items()
+            }
+        else:
+            self.data_manager.trimmed_feature_names = (
+                selection.selected_feature_names
+            )
+            self.data_manager.per_query_trimmed_names = dict(
+                selection.windows_by_query
+            )
+            self.data_manager.enriched_features = (
+                selection.features_by_query
+            )
 
         for q_name in self.data_manager.coresets:
             await self.data_manager.sync_coreset_features(
@@ -296,6 +724,16 @@ class FeaturePipeline:
             for feat in self.data_manager.trimmed_feature_names
             if feat in materialized_external_features
         ]
+        self.data_manager.per_query_trimmed_names = {
+            q_name: [
+                feat
+                for feat in window
+                if feat in materialized_external_features
+            ]
+            for q_name, window in (
+                self.data_manager.per_query_trimmed_names or {}
+            ).items()
+        }
 
     async def _initialize_feature_space(
         self,
