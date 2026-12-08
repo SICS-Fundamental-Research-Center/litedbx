@@ -7,6 +7,7 @@ from .ldb_data_manager import LdbDataManager
 from .llm_resp_templates import (
     BooleanFeatureResponse,
     FeatureRefinementResponse,
+    SemanticDedupResponse,
     FloatFeatureResponse,
     IntFeatureResponse,
     PopulationSpec,
@@ -22,6 +23,7 @@ __all__ = [
     "CoresetStore",
     "DataStream",
     "FeatureRefinementResponse",
+    "SemanticDedupResponse",
     "FloatFeatureResponse",
     "IntFeatureResponse",
     "LdbData",
