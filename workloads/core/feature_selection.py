@@ -3,7 +3,6 @@
 # The selector keeps grouping and ranking state together for readability.
 # pylint: disable=too-many-locals
 
-from collections import defaultdict
 from dataclasses import dataclass
 
 from data_structure import PopulationSpec
@@ -23,9 +22,9 @@ class FeatureSelection:
     ranked_feature_names: list[str]
     selected_feature_names: list[str]
     selected_keys: frozenset[BudgetFeatureKey]
-    # Global-pooled mode only: each branch's relevance window into the
-    # pooled ranking (subset of selected_feature_names, global order).
-    windows_by_query: dict[str, list[str]] | None = None
+    # Each branch's relevance window into the pooled ranking (subset
+    # of selected_feature_names, global order).
+    windows_by_query: dict[str, list[str]]
 
 
 def select_feature_groups_global_pooled(
