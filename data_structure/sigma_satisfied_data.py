@@ -9,6 +9,7 @@ import pandas as pd
 
 from llm import LdbLLMClient
 
+from .feature_store import FeatureStore
 from .ldb_data import LdbData
 from .llm_resp_templates import PopulationSpec
 from .sem_query import Predicate, SemCQ, sigma_as_ucq
@@ -178,6 +179,7 @@ class SigmaSatisfiedData(list[dict[str, SigmaRecord]]):
         tag: str = "",
         enable_cache: bool = True,
         is_remote: bool = False,
+        feature_store: "FeatureStore | None" = None,
     ) -> dict:
         """Synchronize enriched features for one Sigma-satisfied dataset."""
         filename = f"stream_{stream_idx}_sigma_satisfied_data_{tag}.csv"
@@ -239,6 +241,7 @@ class SigmaSatisfiedData(list[dict[str, SigmaRecord]]):
             enriched_features=enriched_features[q_name],
             llm_client=llm_client,
             is_remote=is_remote,
+            feature_store=feature_store,
         )
 
         if enable_cache:
