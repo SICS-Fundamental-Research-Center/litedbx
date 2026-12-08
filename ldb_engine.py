@@ -42,6 +42,7 @@ class LdbEngine:
             "coreset_feature_space",
             "coreset_annotation",
             "coreset_sync",
+            "feature_dedup",
             "coreset_expand",
             "coreset_total",
             "query_trim",
