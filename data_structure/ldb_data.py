@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ import yaml
 from llm import LdbLLMClient
 from llm.auto_swap import MODALITY_RANK
 
+from .feature_store import FeatureStore, cast_value, row_keys_for
 from .llm_resp_templates import (
     BooleanFeatureResponse,
     FloatFeatureResponse,
@@ -188,8 +190,15 @@ class LdbData:
         enriched_features: list[PopulationSpec],
         llm_client: LdbLLMClient,
         is_remote: bool = False,
+        feature_store: "FeatureStore | None" = None,
     ) -> None:
-        """Synchronize DataFrame columns with enriched feature specs."""
+        """Synchronize DataFrame columns with enriched feature specs.
+
+        With a feature store attached, every population first resolves the
+        spec's exact fingerprint in the store (strict row-ID lookup); only
+        rows the store is missing go to the LLM, and their values are
+        written back (user order 2026-12-03: never materialize twice).
+        """
         current_external_features = (
             set(self.df.columns)
             - set(self.base_features)
@@ -220,6 +229,17 @@ class LdbData:
         # Remove features that are no longer in the enriched feature space
         self.df.drop(columns=features_to_remove, inplace=True)
 
+        store = (
+            feature_store
+            if feature_store is not None and feature_store.enabled
+            else None
+        )
+        row_keys = (
+            row_keys_for(self.df, self.id_features, self.base_features)
+            if store is not None and features_to_add
+            else None
+        )
+
         # Add new features to the DataFrame with default values
         for spec in features_to_add:
             if spec.target_col in self.df.columns:
@@ -227,15 +247,97 @@ class LdbData:
                     f"Target column '{spec.target_col}' already exists "
                     "in DataFrame."
                 )
-            self.df[spec.target_col] = await self.sem_map(
-                spec=spec, llm_client=llm_client, is_remote=is_remote
+            if store is None or row_keys is None:
+                self.df[spec.target_col] = await self.sem_map(
+                    spec=spec, llm_client=llm_client, is_remote=is_remote
+                )
+                continue
+            self.df[spec.target_col] = await self._materialize_via_store(
+                spec=spec,
+                llm_client=llm_client,
+                is_remote=is_remote,
+                feature_store=store,
+                row_keys=row_keys,
             )
+
+    async def _materialize_via_store(  # pylint: disable=too-many-arguments
+        self,
+        spec: PopulationSpec,
+        llm_client: LdbLLMClient,
+        is_remote: bool,
+        feature_store: "FeatureStore",
+        row_keys: pd.Series,
+    ) -> pd.Series:
+        """Store-first population: reuse stored rows, populate the rest."""
+        plan = feature_store.resolve(
+            spec, llm_client.config, is_remote, list(row_keys)
+        )
+        values: dict[str, Any] = dict(plan.values)
+        if plan.missing:
+            missing_set = set(plan.missing)
+            missing_idx = [
+                idx
+                for idx, key in zip(self.df.index, row_keys)
+                if key in missing_set
+            ]
+            usage_before = dict(llm_client.get_usage_statistics())
+            started = time.monotonic()
+            fresh = await self.sem_map(
+                spec=spec,
+                llm_client=llm_client,
+                is_remote=is_remote,
+                row_subset=pd.Index(missing_idx),
+            )
+            seconds = time.monotonic() - started
+            usage_after = llm_client.get_usage_statistics()
+            cost = {
+                key: usage_after.get(key, 0) - usage_before.get(key, 0)
+                for key in usage_after
+            }
+            fresh_by_key = {
+                key: fresh.loc[idx]
+                for idx, key in zip(missing_idx, plan.missing)
+            }
+            feature_store.record(
+                plan.fingerprint,
+                spec,
+                llm_client.config,
+                is_remote,
+                {key: str(val) for key, val in fresh_by_key.items()},
+                seconds=seconds,
+                cost=cost,
+            )
+            values.update(fresh_by_key)
+            logger.info(
+                "FeatureStore: %s materialized %d rows in %.2fs "
+                "(%d reused, %.2fs recovered, source=%s)",
+                spec.target_col,
+                len(plan.missing),
+                seconds,
+                len(plan.values),
+                plan.recovered_seconds,
+                plan.source,
+            )
+        else:
+            logger.info(
+                "FeatureStore: %s fully reused (%d rows, %.2fs recovered, "
+                "source=%s)",
+                spec.target_col,
+                len(plan.values),
+                plan.recovered_seconds,
+                plan.source,
+            )
+        return pd.Series(
+            [cast_value(values[key], spec.feature_type) for key in row_keys],
+            index=self.df.index,
+        )
 
     async def sem_map(
         self,
         spec: PopulationSpec,
         llm_client: LdbLLMClient,
         is_remote: bool = True,
+        row_subset: pd.Index | None = None,
     ) -> pd.Series:
         """Map one semantic feature spec into a pandas Series."""
         response_model = None
@@ -250,7 +352,8 @@ class LdbData:
         if spec.source_col not in self.df:
             raise ValueError(f"Source column not found: {spec.source_col}")
 
-        data_items = self.df[spec.source_col].tolist()
+        frame = self.df if row_subset is None else self.df.loc[row_subset]
+        data_items = frame[spec.source_col].tolist()
         data_items_wrapped = [
             [item] for item in data_items
         ]  # Wrap each item in a list
@@ -264,7 +367,7 @@ class LdbData:
         )
 
         values = [r.value for r in resp]  # type: ignore[attr-defined]
-        return pd.Series(values, index=self.df.index)
+        return pd.Series(values, index=frame.index)
 
     def _cq_map(self, predicate: Predicate) -> pd.Series:
         """Evaluate one conjunctive-query predicate over the DataFrame."""
