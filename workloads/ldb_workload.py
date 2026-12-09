@@ -139,7 +139,6 @@ class LdbWorkload:
             ckpt_path=self.CKPT_path,
             llm_client=self.llm_client,
             usage_statistics=self.usage_statistics,
-            random_seed=self.random_seed,
             b_lab=self.b_lab,
             b_se=self.b_se,
             b_fs=self.b_fs,
@@ -184,6 +183,7 @@ class LdbWorkload:
                     "sigma_augmentation",
                     "feature_space_init",
                     "feature_space_refine",
+                    "feature_space_dedup",
                     "materialize_labeled_full",
                     "materialize_unlabeled_full",
                     "materialize_unlabeled_inc",
@@ -249,6 +249,7 @@ class LdbWorkload:
             probe_coreset_maintainer,
             probe_query_execution,
         ) = self._build_runtime_components(probe_data_manager, False)
+        probe_query_execution.matrix_name_suffix = "_probe"
         probe_snapshot = LiteDBXRuntimeSnapshot(
             data_manager=probe_data_manager,
             annotation_selections=copy.deepcopy(annotation_selections),
@@ -270,6 +271,18 @@ class LdbWorkload:
         step_end = time()
         durations["coreset_sync"] = step_end - step_start
         phase_bounds["coreset_sync"] = (step_start, step_end)
+
+        step_start = step_end
+        # Cross-branch semantic dedup (user order 2026-12-02): after every
+        # branch materialized its candidates, one LLM review merges
+        # same-concept features onto canonical columns BEFORE trimming, so
+        # the final materialization never pays for a duplicate.
+        self.dedup_report = (
+            await self._feature_pipeline.dedup_feature_space_across_branches()
+        )
+        step_end = time()
+        durations["feature_dedup"] = step_end - step_start
+        phase_bounds["feature_dedup"] = (step_start, step_end)
 
         step_start = step_end
         await self._feature_pipeline.rank_and_trim_feature_space()
@@ -438,6 +451,11 @@ class LdbWorkload:
             enable_cache=self.enable_cache,
         )
         await probe_snapshot.feature_pipeline.sync_coreset_features(tag="init")
+        # The snapshot predates the main run's dedup, so the probe applies
+        # the SAME dedup (fingerprint-cached review) before trimming —
+        # otherwise the certificate would bound a different feature space
+        # than the one the main run deploys.
+        await probe_snapshot.feature_pipeline.dedup_feature_space_across_branches()
         await probe_snapshot.feature_pipeline.rank_and_trim_feature_space()
         if self.enable_coreset_expansion:
             probe_snapshot.coreset_maintainer.expand_coresets(inc_round=0)
