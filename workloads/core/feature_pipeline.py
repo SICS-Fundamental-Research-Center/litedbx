@@ -640,42 +640,38 @@ class FeaturePipeline:
 
         self.data_manager.selection_mode["per_query_budget"] = self.b_se
         if getattr(self, "selection_order", "quality") == "voting":
-            # Voting arm: the SAME pool as the
-            # quality arm, re-ordered by cross-branch votes; every query
-            # deploys one shared prefix cutoff, so the per-query tables
-            # keep every pool feature the branch owns (no windowing) and
-            # each prefix activates its own subset.
-            pool_members = set(selection.selected_feature_names)
+            # Voting arm: the SAME pooled budget and the SAME positivity
+            # windows as the quality arm (importance > 0 per branch);
+            # only the ORDER of the pool differs -- cross-branch votes
+            # instead of mean normalized importance. Cut keys that are
+            # <= 0 on every branch appear in no window and drop out of
+            # the pool; each branch's table is its window re-ordered
+            # along the vote ranking, and deployment is the engine's
+            # per-branch (<= b_se) caliber-A selection.
+            window_sets = {
+                q_name: set(names)
+                for q_name, names in selection.windows_by_query.items()
+            }
+            window_union = (
+                set().union(*window_sets.values())
+                if window_sets else set()
+            )
             self.data_manager.trimmed_feature_names = [
                 name
                 for name in voting_ranking
-                if name in pool_members
+                if name in window_union
             ]
-            pool_key_set = set(selection.selected_keys)
-            required_keys = required_feature_keys(self.queries)
-            self.data_manager.enriched_features = {
-                q_name: [
-                    spec
-                    for spec in feature_space
-                    if budget_feature_key(spec, required_keys)
-                    in pool_key_set
-                ]
-                for q_name, feature_space
-                in self.data_manager.enriched_features.items()
-            }
-            own_names = {
-                q_name: {spec.target_col for spec in specs}
-                for q_name, specs
-                in self.data_manager.enriched_features.items()
-            }
             self.data_manager.per_query_trimmed_names = {
                 q_name: [
                     name
                     for name in self.data_manager.trimmed_feature_names
-                    if name in own
+                    if name in window
                 ]
-                for q_name, own in own_names.items()
+                for q_name, window in window_sets.items()
             }
+            self.data_manager.enriched_features = (
+                selection.features_by_query
+            )
         else:
             self.data_manager.trimmed_feature_names = (
                 selection.selected_feature_names
