@@ -11,6 +11,7 @@ from llm import LdbLLMClient
 from .annotation_sampling import AnnotationSelection
 from .coreset import CoresetStore
 from .data_stream import DataStream
+from .feature_store import FeatureStore
 from .ldb_data import LdbData
 from .llm_resp_templates import PopulationSpec
 from .sem_query import Predicate, SemCQ
@@ -36,6 +37,9 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
         self.queries = queries
         self.llm_client = llm_client
         self.dynamic_steps = dynamic_steps
+        # Global feature store keyed by the data directory (user order
+        # 2026-12-03): store-first population, never materialize twice.
+        self.feature_store = FeatureStore.for_data_dir(data_dir)
 
         self.data_stream = DataStream()
         self.sigma_satisfied_data = SigmaSatisfiedData()
@@ -44,6 +48,21 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
         self.enriched_features: dict[str, list[PopulationSpec]] = {}
         self.relevant_base_features: dict[str, list[str]] = {}
         self.trimmed_feature_names: list[str] = []
+        # Global-pooled trim (user order 2026-12-02): each branch's
+        # relevance window into the shared pool ranking, in pool order.
+        self.per_query_trimmed_names: dict[str, list[str]] | None = None
+        # Cross-branch vote ranking of the same pool (voting arm): the
+        # cutoff varies by run, the ranking is computed once.
+        self.voting_feature_names: list[str] | None = None
+        # Ballot counts by feature name from the same voting pass (user
+        # order 2026-12-05): consumed by the selection tie-break as the
+        # sharing metric ("greater sharing" = more branch ballots).
+        self.feature_votes: dict[str, int] | None = None
+        # Rewrite-selection caliber: "quality" = per-query window argmin
+        # capped at b_se (default); "single_k" = one shared prefix of the
+        # given length for every query, no per-query enumeration (voting
+        # arm / fixed-prefix probes).
+        self.selection_mode: dict = {"mode": "quality", "single_k": None}
         self.rewrite_rules: dict[str, dict] = {}
 
         self.ckpt_path = self._default_ckpt_path()
@@ -157,6 +176,7 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
             tag=tag,
             enable_cache=enable_cache,
             is_remote=is_remote,
+            feature_store=self.feature_store,
         )
 
     async def sync_sigma_satisfied_data_features(
@@ -177,6 +197,7 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
             tag=tag,
             enable_cache=enable_cache,
             is_remote=is_remote,
+            feature_store=self.feature_store,
         )
 
     def eval_query_quality(
