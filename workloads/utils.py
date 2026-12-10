@@ -314,6 +314,189 @@ def clf_to_rules(
     return rules
 
 
+def forest_to_rules(
+    clf: RandomForestClassifier,
+    feature_names: list[str],
+    disjunction_budget: int,
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    sample_weight: np.ndarray | None = None,
+    allowed_rule_features: set[str] | None = None,
+    debug: bool = False,
+) -> list[list[tuple[str, float, str]]]:
+    """Export the forest itself as a bounded UCQ.
+
+    Every root-to-leaf path that its own tree votes positive is one
+    conjunction and the forest is their disjunction. clf_to_rules fits a
+    surrogate tree to the forest's predictions on the reference frame and
+    returns nothing when those predictions are all negative; the export
+    reads what the trees learned on the annotated rows instead, so it does
+    not collapse there. A conjunction that another one already covers is
+    dropped; past the disjunction budget the conjunctions with the
+    strongest annotated evidence are kept.
+    """
+    assert len(feature_names) == clf.n_features_in_
+    if disjunction_budget <= 0:
+        return []
+
+    train_y = np.asarray(y_train, dtype=int)
+    weights = (
+        np.ones(len(train_y), dtype=float)
+        if sample_weight is None
+        else np.asarray(sample_weight, dtype=float)
+    )
+    if len(weights) != len(train_y) or len(X_train) != len(train_y):
+        raise ValueError("Features, labels and sample_weight must align.")
+    if np.asarray(X_train).shape[1] != len(feature_names):
+        raise ValueError(
+            "Training features must align with the classifier schema."
+        )
+    positive_positions = np.flatnonzero(clf.classes_ == 1)
+    if len(positive_positions) != 1:
+        return []
+    # A forest fits its trees on class positions, so a tree's classes_ are
+    # positions into the forest's classes_ -- not labels.  A bootstrap sample
+    # may also hold one class only: an all-positive coreset gives trees whose
+    # single class is the positive one and a root leaf that votes positive.
+    positive_position = int(positive_positions[0])
+
+    eligible_positions = [
+        index
+        for index, feature_name in enumerate(feature_names)
+        if allowed_rule_features is None
+        or feature_name in allowed_rule_features
+    ]
+    if not eligible_positions:
+        return [[]] if train_y.mean() >= 0.5 else []
+    rule_feature_names = {feature_names[index] for index in eligible_positions}
+    train_features = np.asarray(X_train)[:, eligible_positions]
+    feature_positions = {
+        feature_names[index]: position
+        for position, index in enumerate(eligible_positions)
+    }
+
+    def canonicalize_rule(path):
+        intervals = {}
+        for feature, threshold, operator in path:
+            intervals.setdefault(feature, [-np.inf, np.inf])
+            if operator == "<=":
+                intervals[feature][1] = min(intervals[feature][1], threshold)
+            else:
+                intervals[feature][0] = max(intervals[feature][0], threshold)
+        return tuple(
+            (feature, low, high)
+            for feature, (low, high) in sorted(intervals.items())
+        )
+
+    def positive_leaves(estimator) -> list[tuple]:
+        """Intervals of the leaves one tree votes positive. A leaf whose path
+        splits on a feature outside the allowed set has no faithful
+        conjunction and is skipped."""
+        votes = np.flatnonzero(estimator.classes_ == positive_position)
+        if len(votes) != 1:
+            return []
+        tree = cast(_SklearnTree, estimator.tree_)
+        leaves = []
+
+        def traverse(node_id: int, path: list) -> None:
+            if tree.children_left[node_id] == tree.children_right[node_id]:
+                rule = canonicalize_rule(path)
+                if (
+                    int(np.argmax(tree.value[node_id][0])) == int(votes[0])
+                    and all(
+                        feature in rule_feature_names
+                        for feature, _low, _high in rule
+                    )
+                ):
+                    leaves.append(rule)
+                return
+
+            feature_name = feature_names[tree.feature[node_id]]
+            threshold = tree.threshold[node_id]
+            traverse(
+                tree.children_left[node_id],
+                path + [(feature_name, threshold, "<=")],
+            )
+            traverse(
+                tree.children_right[node_id],
+                path + [(feature_name, threshold, ">")],
+            )
+
+        traverse(0, [])
+        return leaves
+
+    def covers(wider, narrower) -> bool:
+        """True when the wider conjunction's region contains the narrower's:
+        a subset of its features, none of them bounded more tightly."""
+        bounds = {feature: (low, high) for feature, low, high in narrower}
+        return all(
+            feature in bounds
+            and low <= bounds[feature][0]
+            and high >= bounds[feature][1]
+            for feature, low, high in wider
+        )
+
+    def evaluate_rule(rule, data):
+        mask = np.ones(len(data), dtype=bool)
+        for feature, low, high in rule:
+            position = feature_positions[feature]
+            if low != -np.inf:
+                mask &= data[:, position] > low
+            if high != np.inf:
+                mask &= data[:, position] <= high
+        return mask
+
+    candidate_rules = sorted(
+        {
+            rule
+            for estimator in clf.estimators_
+            for rule in positive_leaves(estimator)
+        },
+        key=str,
+    )
+    candidate_rules = [
+        rule
+        for rule in candidate_rules
+        if not any(
+            other is not rule and covers(other, rule)
+            for other in candidate_rules
+        )
+    ]
+
+    if len(candidate_rules) > disjunction_budget:
+        train_y_bool = train_y.astype(bool)
+
+        def rule_priority(rule):
+            train_mask = evaluate_rule(rule, train_features)
+            evidence = float(
+                weights[train_mask & train_y_bool].sum()
+                - weights[train_mask & ~train_y_bool].sum()
+            )
+            return (-evidence, len(rule), str(rule))
+
+        candidate_rules = sorted(
+            candidate_rules, key=rule_priority
+        )[:disjunction_budget]
+
+    rules = []
+    for rule in candidate_rules:
+        reconstructed = []
+        for feature, low, high in rule:
+            if low != -np.inf:
+                reconstructed.append((feature, low, ">"))
+            if high != np.inf:
+                reconstructed.append((feature, high, "<="))
+        rules.append(reconstructed)
+
+    if debug:
+        logger.info(
+            "Exported %d conjunction(s) from the positive leaves of %d trees.",
+            len(rules),
+            len(clf.estimators_),
+        )
+    return rules
+
+
 def apply_rules(
     rules: list, df: pd.DataFrame, debug: bool = False
 ) -> pd.Series:

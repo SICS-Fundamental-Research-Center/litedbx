@@ -32,6 +32,7 @@ from workloads.utils import (
     apply_rules,
     clf_to_rules,
     encode_features,
+    forest_to_rules,
     loss_by_selectivity,
     train_classifier,
 )
@@ -56,6 +57,7 @@ class QueryExecution:
         enable_subj: bool = True,
         enable_obj: bool = True,
         enable_cache: bool = True,
+        empty_rule_fallback: str = "",
     ) -> None:
         self._coreset_maintainer = coreset_maintainer
         self.data_manager = data_manager
@@ -69,6 +71,12 @@ class QueryExecution:
         self.enable_subj = enable_subj
         self.enable_obj = enable_obj
         self.enable_cache = enable_cache
+        if empty_rule_fallback not in ("", "forest_rules"):
+            raise ValueError(
+                "empty_rule_fallback must be '' or 'forest_rules', got "
+                f"{empty_rule_fallback!r}."
+            )
+        self.empty_rule_fallback = empty_rule_fallback
 
     async def execute_queries(
         self,
@@ -243,6 +251,7 @@ class QueryExecution:
             "overall_selectivity": stream_stat["overall_selectivity"],
             "stream_sizes": stream_stat["stream_sizes"],
             "total_size": stream_stat["total_size"],
+            "forest_export": False,
         }
 
     def _candidate_feature_set(
@@ -524,6 +533,7 @@ class QueryExecution:
             "overall_selectivity",
             "stream_sizes",
             "total_size",
+            "forest_export",
         ]
         execution_results: dict[str, Any] = {stat: {} for stat in stats}
         execution_results["L_avg"] = float("inf")
@@ -604,7 +614,7 @@ class QueryExecution:
             + self.memory_cost(train_Y)
         )
         rules_trace.setdefault(q_name, [])
-        pred_Y_li, rules = self._propagate_and_extract_rules(
+        pred_Y_li, rules, forest_export = self._propagate_and_extract_rules(
             train_X=train_X,
             train_Y=train_Y,
             sample_weight=None,
@@ -620,6 +630,18 @@ class QueryExecution:
         ] = pred_Y_li[0]
 
         trans_Y = apply_rules(rules, encode_features(test_X))
+        if forest_export:
+            logger.info(
+                "Empty distilled rule for query %s with %s (%s): exported "
+                "the training forest as %d conjunction(s) (%d of %d Sigma "
+                "rows selected).",
+                q_name,
+                candidate,
+                active_external_features,
+                len(rules),
+                int(trans_Y.sum()),
+                len(trans_Y),
+            )
         pred_eval_results = self.data_manager.eval_query_quality(
             q_name=q_name,
             selected_cols=self.queries[q_name].selected,
@@ -683,7 +705,30 @@ class QueryExecution:
             "overall_selectivity": stream_stat["overall_selectivity"],
             "stream_sizes": stream_stat["stream_sizes"],
             "total_size": stream_stat["total_size"],
+            "forest_export": forest_export,
         }
+
+    def _forest_export_due(
+        self, train_X: pd.DataFrame, train_Y: pd.Series
+    ) -> bool:
+        """Empty-rule fallback condition (user order 2026-12-10).
+
+        clf_to_rules fits a surrogate tree to the forest's predictions on
+        the unlabeled Sigma frame, so an empty rule says that no positive
+        region survived distillation -- not that the trees hold no positive
+        leaf. With ``empty_rule_fallback="forest_rules"`` a branch whose
+        distillation returned no UCQ although its annotated coreset holds
+        positives (and it has at least one active feature) exports the
+        training forest itself as its UCQ; when its trees hold no positive
+        leaf, the same forest refitted with single-row leaves is exported
+        instead. Off by default: every recorded result reproduces as
+        published.
+        """
+        return (
+            self.empty_rule_fallback == "forest_rules"
+            and train_X.shape[1] > 0
+            and bool((train_Y > 0).any())
+        )
 
     def _active_external_features(
         self, q_name: str, candidate: RewriteCandidate
@@ -745,9 +790,11 @@ class QueryExecution:
         rule_evidence_size: int | None = None,
         allowed_rule_features: set[str] | None = None,
         debug: bool = False,
-    ) -> tuple[list[pd.Series], list]:
+    ) -> tuple[list[pd.Series], list, bool]:
+        """Label propagation plus the branch's UCQ. The third value says
+        whether an empty distillation fell back to the forest export."""
         if train_X.shape[1] == 0:
-            return [pd.Series(1, index=test_X.index, dtype=int)], []
+            return [pd.Series(1, index=test_X.index, dtype=int)], [], False
 
         clf, pred_Y_li = perform_label_propagation(
             train_X,
@@ -776,7 +823,42 @@ class QueryExecution:
             allowed_rule_features=allowed_rule_features,
             debug=debug,
         )
-        return pred_Y_li, rules
+        forest_export = not rules and self._forest_export_due(train_X, train_Y)
+        if forest_export:
+            def export(forest: RandomForestClassifier) -> list:
+                return forest_to_rules(
+                    forest,
+                    feature_names=train_X.columns.tolist(),
+                    disjunction_budget=self.b_rew,
+                    X_train=encoded_train_X.to_numpy(),
+                    y_train=train_Y.to_numpy(),
+                    sample_weight=sample_weight,
+                    allowed_rule_features=allowed_rule_features,
+                    debug=debug,
+                )
+
+            rules = export(clf)
+            if not rules and forest_config.min_samples_leaf > 1:
+                # No positive leaf: the forest needs min_samples_leaf rows per
+                # leaf, so a positive that is the only row its features mark
+                # cannot be split off and every tree stops at a root leaf
+                # voting negative.  Refit the same forest with single-row
+                # leaves (same depth, same tree count) and export that one.
+                logger.info(
+                    "Training forest has no positive leaf; exporting the "
+                    "forest refitted with min_samples_leaf=1."
+                )
+                rules = export(
+                    train_classifier(
+                        encode_features(train_X),
+                        train_Y,
+                        n_estimators=forest_config.n_estimators,
+                        max_depth=forest_config.max_depth,
+                        min_samples_leaf=1,
+                        sample_weight=sample_weight,
+                    )
+                )
+        return pred_Y_li, rules, forest_export
 
     @staticmethod
     def _record_execution_results(
@@ -821,7 +903,7 @@ class QueryExecution:
                 + self.memory_cost(test_X)
                 + self.memory_cost(train_Y)
             )
-            pred_Y_li, rules = self._propagate_and_extract_rules(
+            pred_Y_li, rules, _ = self._propagate_and_extract_rules(
                 train_X=train_X,
                 train_Y=train_Y,
                 sample_weight=sample_weight,

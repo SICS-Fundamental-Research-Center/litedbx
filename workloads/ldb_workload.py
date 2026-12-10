@@ -69,6 +69,14 @@ def experiment_checkpoint_path(
 class LdbWorkload:
     """LiteDBX workload API consumed by :class:`ldb_engine.LdbEngine`."""
 
+    # What a branch deploys when rule distillation returns an empty UCQ
+    # although its annotated coreset holds positives (user order
+    # 2026-12-10): "" keeps the empty rule (``WHERE FALSE``) as in every
+    # recorded result; "forest_rules" exports the training forest itself
+    # as the UCQ (each positive leaf of each tree is one conjunction).
+    # Read when a QueryExecution is built.
+    empty_rule_fallback: str = ""
+
     def __init__(
         self,
         data_dir: str,
@@ -164,6 +172,7 @@ class LdbWorkload:
             enable_subj=self.enable_subj,
             enable_obj=self.enable_obj,
             enable_cache=enable_cache,
+            empty_rule_fallback=self.empty_rule_fallback,
         )
         return feature_pipeline, coreset_maintainer, query_execution
 
