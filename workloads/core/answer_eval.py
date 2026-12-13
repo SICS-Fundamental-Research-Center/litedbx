@@ -30,21 +30,31 @@ INF = float("inf")
 
 def eval_rowset(
     retrieved: set[tuple] | list[tuple],
-    gt_path: Path,
+    gt_path: Path | pd.DataFrame,
     selected_col: str,
+    *,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """Row-set F1 of a retrieved set against a single-column engine GT
-    file. Bit-exact replica of the engine's _quality_metrics math (the
-    night driver's parity check against engine trans_eval). NaN rows
-    stay elements instead of SemBench's dropna -- disclosed divergence,
-    unreachable while SELECT columns are NOT-NULL id columns."""
-    gt = {tuple(row) for row in pd.read_csv(gt_path)[[selected_col]].values}
+    file. A limited answer must already have been cut to its first k rows.
+    SemBench Movie Q1/Q2 use min(k, |GT|) for recall. Medical Q3/Q8 keep
+    all hits and pad the reference to k with misses, equivalent for unique
+    patient IDs. Never truncate the gold file to its first k rows.
+    """
+    source = (
+        gt_path if isinstance(gt_path, pd.DataFrame) else pd.read_csv(gt_path)
+    )
+    gt = set(source[[selected_col]].itertuples(index=False, name=None))
     retrieved = {tuple(t) for t in retrieved}
+    if limit is not None and len(retrieved) > limit:
+        raise ValueError("Apply LIMIT before converting the answer to a set")
     tp = len(gt.intersection(retrieved))
     fp = len(retrieved - gt)
-    fn = len(gt - retrieved)
+    target = len(gt) if limit is None else min(limit, len(gt))
+    fn = target - tp
     if fp == 0 and fn == 0 and tp == 0:
-        precision = recall = f1 = 1.0
+        precision = 1.0
+        recall = f1 = 1.0 if limit is None else 0.0
     else:
         precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
         recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
@@ -61,22 +71,28 @@ def eval_rowset(
         "precision": precision,
         "recall": recall,
         "f1": f1,
-        "n_gt": len(gt),
+        "n_gt": target,
         "n_retrieved": len(retrieved),
         "gt_empty": not gt,
     }
 
 
 def eval_filter(
-    answer: pd.DataFrame, gt_path: Path, selected_col: str
+    answer: pd.DataFrame,
+    gt_path: Path | pd.DataFrame,
+    selected_col: str,
+    *,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     """F1 of an assembled answer table (engine GT file format)."""
+    if limit is not None:
+        answer = answer.head(limit).dropna(subset=[selected_col])
     retrieved = {tuple(row) for row in answer[[selected_col]].values}
-    return eval_rowset(retrieved, gt_path, selected_col)
+    return eval_rowset(retrieved, gt_path, selected_col, limit=limit)
 
 
 def eval_argmax_choice(
-    answer: pd.DataFrame, gt_path: Path, cols: list[str]
+    answer: pd.DataFrame, gt_path: Path | pd.DataFrame, cols: list[str]
 ) -> dict[str, Any]:
     """SemBench "most/least" caliber: an exactly-one-row answer is fully
     correct iff its value tuple is one of the GT's tied extremes.
@@ -90,9 +106,15 @@ def eval_argmax_choice(
     convention); SemBench leaves f1 at the dataclass default --
     unreachable while GT files carry at least one extreme.
     """
+    if isinstance(gt_path, pd.DataFrame):
+        # A prefix supplies the matching media, not the final census winners.
+        counts = gt_path.groupby(cols).size()
+        winners = counts[counts == counts.max()].reset_index()
+    else:
+        winners = pd.read_csv(gt_path, dtype=str)
     gt = {
         tuple(str(v) for v in row)
-        for row in pd.read_csv(gt_path, dtype=str)[cols]
+        for row in winners[cols]
         .dropna()
         .itertuples(index=False, name=None)
     }

@@ -21,4 +21,9 @@ enable_coreset_expansion: True
 loo_step: 1
 delta: 0.2  # Theorem 3 holds with probability at least 1 - delta.
 
+# Reuse when B_new <= eta. Override for the chosen experiment.
+eta: 0.6
+# Main trajectory [0.6, 0.8, 1.0]. For independent jumps run [0.6, x]
+# per target x. For calibration only, set LDB_FORCE_REUSE=1 and use
+# [0.6, 0.7, 0.8, 0.9, 1.0] in a separate run.
 dynamic_setting: [1.0]

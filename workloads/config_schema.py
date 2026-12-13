@@ -31,7 +31,7 @@ def validate_workload_config(config: Mapping[str, Any]) -> None:
     """Reject incomplete, unknown, or query-specific workload settings."""
     keys = set(config)
     missing = UNIVERSAL_CONFIG_KEYS - keys
-    unknown = keys - UNIVERSAL_CONFIG_KEYS
+    unknown = keys - UNIVERSAL_CONFIG_KEYS - {"eta"}
     if missing:
         raise ValueError(f"Missing workload config keys: {sorted(missing)}")
     if unknown:
@@ -70,6 +70,15 @@ def validate_workload_config(config: Mapping[str, Any]) -> None:
         or not 0 < float(delta) < 1
     ):
         raise ValueError("Workload config 'delta' must be between 0 and 1.")
+    if "eta" in config:
+        eta = config["eta"]
+        if (
+            isinstance(eta, bool)
+            or not isinstance(eta, Real)
+            or not 0 <= eta <= 1
+        ):
+            raise ValueError("Workload config 'eta' must be in [0, 1].")
+
     dynamic_setting = config["dynamic_setting"]
     if not isinstance(dynamic_setting, list) or not dynamic_setting:
         raise ValueError(

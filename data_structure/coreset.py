@@ -4,6 +4,7 @@
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 from typing import TypedDict
 
@@ -70,6 +71,7 @@ class CoresetStore(dict[str, CoresetRecord]):
         seed: int = 42,
         use_hitl: bool = True,
         enable_cache: bool = True,
+        retry_single_class: bool = True,
     ) -> dict[str, AnnotationSelection]:
         """Acquire query annotations and initialize each query coreset."""
         selection_dict = {}
@@ -86,6 +88,7 @@ class CoresetStore(dict[str, CoresetRecord]):
                 seed=seed,
                 use_hitl=use_hitl,
                 enable_cache=enable_cache,
+                retry_single_class=retry_single_class,
             )
         return selection_dict
 
@@ -129,6 +132,7 @@ class CoresetStore(dict[str, CoresetRecord]):
         seed: int = 42,
         use_hitl: bool = True,
         enable_cache: bool = True,
+        retry_single_class: bool = True,
     ) -> AnnotationSelection:
         """Acquire labels for one query."""
         record = sigma_satisfied_data[stream_idx][q_name]
@@ -138,19 +142,6 @@ class CoresetStore(dict[str, CoresetRecord]):
             raise ValueError(
                 f"Labels for query '{q_name}' in stream-{stream_idx} "
                 "have not been initialized."
-            )
-
-        if use_hitl:
-            acquired_labels = labels
-        else:
-            acquired_labels = await acquire_pseudo_labels_by_llm(
-                sigma_satisfied_data=sigma_satisfied_data,
-                queries=queries,
-                llm_client=llm_client,
-                ckpt_root=pseudo_ckpt_root or ckpt_root,
-                q_name=q_name,
-                stream_idx=stream_idx,
-                enable_cache=enable_cache,
             )
 
         labeling_budget = _clamp_labeling_budget(
@@ -172,21 +163,22 @@ class CoresetStore(dict[str, CoresetRecord]):
             diversity_columns=diversity_columns,
             has_semantic_proxy=has_semantic_proxy,
         )
+        # In a paired comparison, choose O before seeing either label source.
+        # The online labels never determine the proxy strata.
+        paired = os.getenv("LDB_MATCHED_LABELS") == "1"
+        retry_single_class = retry_single_class and not paired
         pseudo_labels = None
-        if annotation_strategy != "random":
-            pseudo_labels = (
-                acquired_labels
-                if not use_hitl
-                else await acquire_pseudo_labels_by_llm(
-                    sigma_satisfied_data=sigma_satisfied_data,
-                    queries=queries,
-                    llm_client=llm_client,
-                    ckpt_root=pseudo_ckpt_root or ckpt_root,
-                    q_name=q_name,
-                    stream_idx=stream_idx,
-                    enable_cache=enable_cache,
-                )
+        if annotation_strategy != "random" or (not use_hitl and not paired):
+            pseudo_labels = await acquire_pseudo_labels_by_llm(
+                sigma_satisfied_data=sigma_satisfied_data,
+                queries=queries,
+                llm_client=llm_client,
+                ckpt_root=pseudo_ckpt_root or ckpt_root,
+                q_name=q_name,
+                stream_idx=stream_idx,
+                enable_cache=enable_cache,
             )
+        acquired_labels = labels if use_hitl else pseudo_labels
         annotation_selection = _select_annotation_sample(
             data=data,
             pseudo_labels=pseudo_labels,
@@ -197,7 +189,9 @@ class CoresetStore(dict[str, CoresetRecord]):
         )
         retry_seed = 0
         while (
-            labels.loc[annotation_selection.indices].nunique() < 2
+            retry_single_class
+            and (use_hitl or queries[q_name].Ps)
+            and acquired_labels.loc[annotation_selection.indices].nunique() < 2
             and retry_seed <= 42
         ):
             logger.warning(
@@ -253,6 +247,10 @@ class CoresetStore(dict[str, CoresetRecord]):
                 q_name=q_name,
                 stream_idx=stream_idx,
                 enable_cache=enable_cache,
+                online_rows=(
+                    annotation_selection.indices
+                    if os.getenv("LDB_MATCHED_LABELS") == "1" else None
+                ),
             )
 
         labeled_indices = annotation_selection.indices
@@ -280,6 +278,7 @@ class CoresetStore(dict[str, CoresetRecord]):
             stream_idx=stream_idx,
             data=data,
             labels=labels,
+            acquired_labels=acquired_labels,
             labeled_indices=labeled_indices,
             remaining_indices=remaining_indices,
         )
@@ -455,17 +454,24 @@ async def acquire_pseudo_labels_by_llm(  # pylint: disable=too-many-arguments,to
     q_name: str,
     stream_idx: int = 0,
     enable_cache: bool = True,
+    online_rows: pd.Index | None = None,
 ) -> pd.Series:
-    """Acquire pseudo-labels for one query using the configured LLM."""
+    """Generate local proxies or label only the sampled rows online."""
     data = sigma_satisfied_data[stream_idx][q_name]["ldb_data"]
     semcq = queries[q_name]
-    cache_key = _pseudo_label_cache_key(data.df, semcq, llm_client)
-    ckpt_path = (
-        ckpt_root / q_name / f"pseudo_labels_{stream_idx}_{cache_key}.csv"
-    )
-    if enable_cache and ckpt_path.exists():
-        logger.debug("Loading pseudo labels generated by LLM from cache.")
-        return pd.read_csv(ckpt_path, index_col=0).iloc[:, 0]
+    if not semcq.Ps:
+        # Pure structural branches already satisfy Sigma.
+        return pd.Series(True, index=data.df.index)
+    # Online labels measure actual API use. Never reuse a local proxy.
+    enable_cache = enable_cache and online_rows is None
+    if enable_cache:
+        cache_key = _pseudo_label_cache_key(data.df, semcq, llm_client)
+        ckpt_path = (
+            ckpt_root / q_name / f"pseudo_labels_{stream_idx}_{cache_key}.csv"
+        )
+        if ckpt_path.exists():
+            logger.debug("Loading pseudo labels generated by LLM from cache.")
+            return pd.read_csv(ckpt_path, index_col=0).iloc[:, 0]
     spec_labels = []
     for idx, sem_pred in enumerate(semcq.Ps):
         spec = PopulationSpec(
@@ -476,12 +482,12 @@ async def acquire_pseudo_labels_by_llm(  # pylint: disable=too-many-arguments,to
             feature_type="bool",
         )
         spec_label = await data.sem_map(
-            spec=spec, llm_client=llm_client, is_remote=False
+            spec=spec,
+            llm_client=llm_client,
+            is_remote=online_rows is not None,
+            row_subset=online_rows,
         )
         spec_labels.append(spec_label)
-
-    if not spec_labels:
-        raise ValueError("Empty SemPredicates")
 
     result = spec_labels[0]
     for label in spec_labels[1:]:
@@ -502,6 +508,7 @@ def update_sigma_after_labeling(  # pylint: disable=too-many-arguments,too-many-
     labels: pd.Series,
     labeled_indices: pd.Index,
     remaining_indices: pd.Index,
+    acquired_labels: pd.Series | None = None,
 ) -> None:
     """Remove labeled data from Sigma data and update audit buckets."""
     record = sigma_satisfied_data[stream_idx][q_name]
@@ -512,8 +519,15 @@ def update_sigma_after_labeling(  # pylint: disable=too-many-arguments,too-many-
         labels.loc[remaining_indices].reset_index(drop=True).copy()
     )
 
-    pos_labeled_indices = labeled_indices[labels.loc[labeled_indices]]
-    neg_labeled_indices = labeled_indices[~labels.loc[labeled_indices]]
+    # Only acquired labels decide which annotations bypass retrieval.
+    # Keep gold labels in both audit buckets for scoring noSup errors.
+    if acquired_labels is None:
+        acquired_labels = labels
+    positive = _coerce_bool_labels(
+        acquired_labels.loc[labeled_indices], "acquired labels"
+    )
+    pos_labeled_indices = labeled_indices[positive]
+    neg_labeled_indices = labeled_indices[~positive]
     record["selected_data"] = pd.concat(
         [
             record["selected_data"],
@@ -643,7 +657,7 @@ def _pseudo_label_cache_key(
     payload = {
         "cache_schema": 7,
         "proxy_prompt_schema": 1,
-        "remote_models": llm_client.config.get("REMOTE_MODELS", {}),
+        "local_models": llm_client.config.get("LOCAL_MODELS", {}),
         "inference": {
             key: llm_client.config.get(key)
             for key in (

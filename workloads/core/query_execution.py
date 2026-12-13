@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+from collections import Counter
 from time import perf_counter, time
 from typing import Any
 
@@ -19,6 +20,15 @@ from sklearn.ensemble import RandomForestClassifier
 from data_structure import LdbData, LdbDataManager, SemCQ
 from llm import LdbLLMClient
 from workloads.core.coreset_maintainer import CoresetMaintainer
+from workloads.core.dynamic import (
+    Snapshot,
+    branch_shift_budget,
+    check_finite_pool,
+    compute_inc_error_certificate,
+    query_evidence,
+    scope_quality,
+    transfer_terms,
+)
 from workloads.core.rewrite_candidates import (
     EXPANDED_FOREST,
     ForestConfig,
@@ -30,6 +40,7 @@ from workloads.core.rewrite_candidates import (
 from workloads.core.semantic_features import predicate_key  # noqa: F401  (kept: shared identity helper, used by drivers)
 from workloads.utils import (
     apply_rules,
+    category_maps,
     clf_to_rules,
     encode_features,
     forest_to_rules,
@@ -62,6 +73,9 @@ class QueryExecution:
         self._coreset_maintainer = coreset_maintainer
         self.data_manager = data_manager
         self.queries = queries
+        # A selective refit narrows execution. Its penalties still use the
+        # original workload, independently of which other branches failed.
+        self.workload_size = len(queries)
         self.config = config
         self.llm_client = llm_client
         self.dynamic_setting = dynamic_setting
@@ -84,15 +98,28 @@ class QueryExecution:
         enable_enrich: bool,
         debug: bool = False,
     ) -> tuple[dict[str, set[tuple]], dict[str, pd.DataFrame], dict]:
-        if not enable_rewrite:
-            await self._execute_without_rewrite(debug=debug)
-            return {}, {}, {}
-        if not enable_enrich:
-            self._execute_without_enrichment(debug=debug)
-            return {}, {}, {}
-        best_result, execution_trace = self._rewrite_and_execute_query(
-            debug=debug
-        )
+        if enable_rewrite and enable_enrich:
+            best_result, execution_trace = self._rewrite_and_execute_query(
+                debug=debug
+            )
+        else:
+            # Ablations have a single answer per branch, no candidate search.
+            if not enable_rewrite:
+                evaluations = await self._execute_without_rewrite(debug=debug)
+            else:
+                evaluations = self._execute_without_enrichment(debug=debug)
+            best_result = self._init_execution_results()
+            best_result["L_avg"] = math.nan
+            for name, metrics in evaluations.items():
+                self._record_execution_results(
+                    best_result,
+                    name,
+                    {
+                        "candidate": "noEnr" if enable_rewrite else "noRew",
+                        "trans_eval": metrics,
+                    },
+                )
+            execution_trace = {0: best_result}
         retrieved_data = {
             q_name: best_result["trans_eval"][q_name]["retrieved_data"] \
                 for q_name in self.queries
@@ -119,6 +146,8 @@ class QueryExecution:
         )
         execution_trace = {}
         rules_trace = {}
+        # Prefix candidates differ in columns, but use the same training rows.
+        encodings = {q: {} for q in self.queries}
         for index, candidate in enumerate(candidates):
             execution_results = self._init_execution_results()
             execution_results["candidate_eval_time"] = {}
@@ -129,6 +158,7 @@ class QueryExecution:
                     candidate=candidate,
                     rules_trace=rules_trace,
                     debug=debug,
+                    encoding_cache=encodings[q_name],
                 )
                 candidate_elapsed_time = perf_counter() - candidate_started_at
                 execution_results["candidate_eval_time"][q_name] = (
@@ -174,6 +204,7 @@ class QueryExecution:
                 ),
                 "candidate": best_results["candidate"][q_name],
                 "ucq": list(best_results["rules"][q_name]),
+                "category_maps": best_results["category_maps"][q_name],
             }
             logger.info(
                 "Selected rewrite for query %s with features %s; "
@@ -235,6 +266,7 @@ class QueryExecution:
         return {
             "candidate": candidate.kind,
             "candidate_feature_count": candidate.feature_count,
+            "category_maps": {},
             "rules": [],
             "features": [],
             "pred_eval": eval_results,
@@ -517,6 +549,7 @@ class QueryExecution:
         stats = [
             "candidate",
             "candidate_feature_count",
+            "category_maps",
             "rules",
             "features",
             "pred_eval",
@@ -545,6 +578,7 @@ class QueryExecution:
         candidate: RewriteCandidate,
         rules_trace: dict[str, list],
         debug: bool,
+        encoding_cache: dict[str, dict[str, int]] | None = None,
     ) -> dict[str, Any]:
         if not self.queries[q_name].Ps:
             return self._pure_structural_candidate_result(q_name, candidate)
@@ -574,6 +608,14 @@ class QueryExecution:
             ),
         )
 
+        memory_cost = (
+            self.memory_cost(all_train_X)
+            + self.memory_cost(test_X)
+            + self.memory_cost(all_train_Y)
+        )
+        maps = category_maps(all_train_X, encoding_cache)
+        all_train_X = encode_features(all_train_X, maps)
+        test_X = encode_features(test_X, maps)
         observed_X = all_train_X.iloc[:observed_size]
         observed_Y = all_train_Y.iloc[:observed_size]
         estimated_selectivity = coreset["estimated_selectivity"]
@@ -585,7 +627,7 @@ class QueryExecution:
                 X=observed_X,
                 Y=observed_Y,
                 forest_config=config,
-                query_size=len(self.queries),
+                query_size=self.workload_size,
                 data_size=observed_size,
                 delta=self.delta,
                 loo_step=self.config["loo_step"],
@@ -608,11 +650,6 @@ class QueryExecution:
         train_X = all_train_X
         train_Y = all_train_Y
 
-        memory_cost = (
-            self.memory_cost(train_X)
-            + self.memory_cost(test_X)
-            + self.memory_cost(train_Y)
-        )
         rules_trace.setdefault(q_name, [])
         pred_Y_li, rules, forest_export = self._propagate_and_extract_rules(
             train_X=train_X,
@@ -629,7 +666,7 @@ class QueryExecution:
             "propagated_labels"
         ] = pred_Y_li[0]
 
-        trans_Y = apply_rules(rules, encode_features(test_X))
+        trans_Y = apply_rules(rules, test_X)
         if forest_export:
             logger.info(
                 "Empty distilled rule for query %s with %s (%s): exported "
@@ -663,7 +700,7 @@ class QueryExecution:
             trans_Y=trans_Y,
             b_rew=self.b_rew,
             schema_arity=max(1, rule_feature_count),
-            query_size=len(self.queries),
+            query_size=self.workload_size,
             selected_data_size=len(pred_Y_li[0]) + observed_size,
             delta=self.delta,
             selectivity=estimated_selectivity,
@@ -689,6 +726,7 @@ class QueryExecution:
         return {
             "candidate": candidate.kind,
             "candidate_feature_count": candidate.feature_count,
+            "category_maps": maps,
             "rules": rules,
             "features": active_external_features,
             "pred_eval": pred_eval_results,
@@ -791,7 +829,7 @@ class QueryExecution:
         allowed_rule_features: set[str] | None = None,
         debug: bool = False,
     ) -> tuple[list[pd.Series], list, bool]:
-        """Label propagation plus the branch's UCQ. The third value says
+        """Use consistently encoded train/test features. The third value says
         whether an empty distillation fell back to the forest export."""
         if train_X.shape[1] == 0:
             return [pd.Series(1, index=test_X.index, dtype=int)], [], False
@@ -803,7 +841,6 @@ class QueryExecution:
             sample_weight=sample_weight,
             forest_config=forest_config,
         )
-        encoded_train_X = encode_features(train_X)
         evidence_size = (
             len(train_X) if rule_evidence_size is None else rule_evidence_size
         )
@@ -815,9 +852,9 @@ class QueryExecution:
             clf,
             feature_names=train_X.columns.tolist(),
             disjunction_budget=self.b_rew,
-            X_train=encoded_train_X.iloc[:evidence_size].to_numpy(),
+            X_train=train_X.iloc[:evidence_size].to_numpy(),
             y_train=train_Y.iloc[:evidence_size].to_numpy(),
-            X_reference=encode_features(test_X).to_numpy(),
+            X_reference=test_X.to_numpy(),
             y_reference=pred_Y_li[0].to_numpy(),
             sample_weight=None,
             allowed_rule_features=allowed_rule_features,
@@ -830,7 +867,7 @@ class QueryExecution:
                     forest,
                     feature_names=train_X.columns.tolist(),
                     disjunction_budget=self.b_rew,
-                    X_train=encoded_train_X.to_numpy(),
+                    X_train=train_X.to_numpy(),
                     y_train=train_Y.to_numpy(),
                     sample_weight=sample_weight,
                     allowed_rule_features=allowed_rule_features,
@@ -850,7 +887,7 @@ class QueryExecution:
                 )
                 rules = export(
                     train_classifier(
-                        encode_features(train_X),
+                        train_X,
                         train_Y,
                         n_estimators=forest_config.n_estimators,
                         max_depth=forest_config.max_depth,
@@ -870,7 +907,8 @@ class QueryExecution:
         for key, value in query_results.items():
             execution_results[key][q_name] = value
 
-    def _execute_without_enrichment(self, debug: bool = False) -> None:
+    def _execute_without_enrichment(self, debug: bool = False) -> dict:
+        evaluations = {}
         for q_name in self.queries:
             if not self.queries[q_name].Ps:
                 trans_Y = self._pure_structural_passthrough_labels(
@@ -879,14 +917,14 @@ class QueryExecution:
                 self.data_manager.sigma_satisfied_data[0][q_name][
                     "propagated_labels"
                 ] = trans_Y
-                trans_eval_results = self.data_manager.eval_query_quality(
+                evaluations[q_name] = self.data_manager.eval_query_quality(
                     q_name=q_name,
                     selected_cols=self.queries[q_name].selected,
                     stream_idx=0,
                     pred_labels=[trans_Y],
                 )
                 print("=" * 30)
-                print(trans_eval_results)
+                print(evaluations[q_name])
                 print("=" * 30)
                 continue
             active_external_features = []
@@ -903,6 +941,9 @@ class QueryExecution:
                 + self.memory_cost(test_X)
                 + self.memory_cost(train_Y)
             )
+            maps = category_maps(train_X)
+            train_X = encode_features(train_X, maps)
+            test_X = encode_features(test_X, maps)
             pred_Y_li, rules, _ = self._propagate_and_extract_rules(
                 train_X=train_X,
                 train_Y=train_Y,
@@ -914,8 +955,8 @@ class QueryExecution:
                 "propagated_labels"
             ] = pred_Y_li[0]
 
-            trans_Y = apply_rules(rules, encode_features(test_X))
-            trans_eval_results = self.data_manager.eval_query_quality(
+            trans_Y = apply_rules(rules, test_X)
+            evaluations[q_name] = self.data_manager.eval_query_quality(
                 q_name=q_name,
                 selected_cols=self.queries[q_name].selected,
                 stream_idx=0,
@@ -923,17 +964,19 @@ class QueryExecution:
             )
 
             print("=" * 30)
-            print(trans_eval_results)
+            print(evaluations[q_name])
             print(f"Memory cost for query {q_name}: {memory_cost}")
             print("=" * 30)
+        return evaluations
 
-    async def _execute_without_rewrite(self, debug: bool = False) -> None:
+    async def _execute_without_rewrite(self, debug: bool = False) -> dict:
         from data_structure.llm_resp_templates import BooleanFeatureResponse
 
         assert len(self.data_manager.trimmed_feature_names) > 0, (
             "No available features to be selected."
         )
 
+        evaluations = {}
         for q_name in self.queries:
             if not self.queries[q_name].Ps:
                 # Pure-structural branch: no conditions to ask the LLM
@@ -941,14 +984,14 @@ class QueryExecution:
                 pred_Y = self._pure_structural_passthrough_labels(
                     q_name, range(1)
                 )[0]
-                pred_eval_results = self.data_manager.eval_query_quality(
+                evaluations[q_name] = self.data_manager.eval_query_quality(
                     q_name=q_name,
                     selected_cols=self.queries[q_name].selected,
                     stream_idx=0,
                     pred_labels=[pred_Y],
                 )
                 print("=" * 30)
-                print(pred_eval_results)
+                print(evaluations[q_name])
                 print("=" * 30)
                 continue
             # Same window-rides-along rule as _active_external_features:
@@ -990,366 +1033,300 @@ class QueryExecution:
             )
             pred_Y = pd.Series([r.value for r in resp])
 
-            pred_eval_results = self.data_manager.eval_query_quality(
+            evaluations[q_name] = self.data_manager.eval_query_quality(
                 q_name=q_name,
                 selected_cols=sem_query.selected,
                 stream_idx=0,
                 pred_labels=[pred_Y],
             )
             print("=" * 30)
-            print(pred_eval_results)
+            print(evaluations[q_name])
             print("=" * 30)
+        return evaluations
 
     async def incremental_processing(
-        self, error_certificates: dict[str, float], debug: bool = False
+        self,
+        error_certificates: dict[str, float],
+        debug: bool = False,
+        *,
+        ucqs=None,
+        refresh=None,
     ) -> tuple[bool, list]:
-        eval_results = []
-        rerun = False
-
-        for inc_round in range(1, len(self.dynamic_setting)):
-            start_time = time()
-            eval_results_single_step = {
-                q_name: {
-                    "error_certificate": 0.0,
-                    "pred_eval": {},
-                    "trans_eval": {},
-                }
-                for q_name in self.queries
-            }
-
-            for q_name in self.queries:
-                if self.data_manager.sigma_satisfied_data[inc_round][q_name][
-                    "ldb_data"
-                ].df.empty:
-                    logger.info(
-                        "Inc-Round %s: No sigma-satisfied data available for "
-                        "query '%s'; the stream adds no Sigma rows, so the "
-                        "certificate carries over unchanged.",
-                        inc_round,
-                        q_name,
-                    )
-                    eval_results_single_step[q_name] = (
-                        await self._carryover_query_step(
-                            q_name=q_name,
-                            inc_round=inc_round,
-                            error_certificate=error_certificates.get(
-                                q_name, 0.0
-                            ),
-                        )
-                    )
-                    continue
-
-                step_result = await self._incremental_query_step(
-                    q_name=q_name,
-                    inc_round=inc_round,
-                    eval_results=eval_results,
-                    error_certificate=error_certificates.get(q_name, 0.0)
-                )
-                if step_result is None:
-                    rerun = True
-                    return rerun, []
-
-                eval_results_single_step[q_name] = step_result
-
-            end_time = time()
-            eval_results.append(
-                {
-                    "inc_round": inc_round,
-                    "inc_ratio": self.dynamic_setting[inc_round],
-                    "eval_results": eval_results_single_step,
-                    "eval_time": end_time - start_time,
-                }
-            )
-        return False, eval_results
-
-    async def _carryover_query_step(
-        self,
-        q_name: str,
-        inc_round: int,
-        error_certificate: float,
-    ) -> dict[str, Any]:
-        """Emit the dynamic certificate when a stream adds no Sigma rows.
-
-        The candidate pool is unchanged from the previous stream, so the
-        certificate carries over exactly: sigma_curr = 0 gives d = 0 and
-        B_new = B0 in compute_inc_error_certificate's formula, and
-        pi / |Omega| stay at their accumulated stream-0 values.
+        """Check all queries, then refresh. External E9 drivers can attach
+        dynamic.FinitePool to the pre-certified manager before this call.
         """
-        ss_data_obj = self.data_manager.sigma_satisfied_data
-        active_external_features = self.data_manager.rewrite_rules[q_name][
-            "active_external_features"
+        if len(self.dynamic_setting) <= 1:
+            return False, []
+        eta = self.config.get("eta", 0.6)
+        force = os.environ.get("LDB_FORCE_REUSE", "0") == "1"
+        groups = (
+            {name: list(q.queries) for name, q in ucqs.items()}
+            if ucqs
+            else {b: [b] for b in self.queries}
+        )
+        missing = [
+            b
+            for b, q in self.queries.items()
+            if q.Ps and b not in error_certificates
         ]
-        candidate_kind = self.data_manager.rewrite_rules[q_name]["candidate"]
-        ucq = self.data_manager.rewrite_rules[q_name]["ucq"]
-        if not self.queries[q_name].Ps:
-            trans_Y_li = self._pure_structural_passthrough_labels(
-                q_name, range(inc_round + 1)
-            )
-        else:
-            trans_Y_li = []
-            for i in range(inc_round + 1):
-                stream_ldb_data = ss_data_obj[i][q_name]["ldb_data"]
-                if stream_ldb_data.df.empty:
-                    trans_Y_li.append(pd.Series(dtype=int))
-                    continue
-                test_X = self._select_candidate_features(
-                    ldb_data=stream_ldb_data,
-                    active_external_features=active_external_features,
-                    candidate_kind=candidate_kind,
-                    eligible_base_features=(
-                        self.data_manager.relevant_base_features.get(q_name)
-                    ),
-                )
-                trans_Y_li.append(apply_rules(ucq, encode_features(test_X)))
-        trans_eval = self.data_manager.eval_query_quality(
-            q_name=q_name,
-            selected_cols=self.queries[q_name].selected,
-            stream_idx=inc_round,
-            pred_labels=trans_Y_li,
-        )
-        err_new = trans_eval["Err"]
-        true_selectivity = ss_data_obj[inc_round][q_name][
-            "accumulated_true_selectivity"
-        ]
-        assert true_selectivity
-        error_bound = compute_error_bound(error_certificate, true_selectivity)
-        logger.info(
-            "Dynamic certificate for query '%s' in stream-%s: "
-            "B_new=%.4f, Err_new=%.4f, slack=%.4f, Phi_new=%.4f, "
-            "pi_new=%.4f, |Omega|=%s, F1_reuse=%.4f.",
-            q_name,
-            inc_round,
-            error_certificate,
-            err_new,
-            error_certificate - err_new,
-            error_bound,
-            true_selectivity,
-            trans_eval["omega"],
-            trans_eval["f1"],
-        )
-        return {
-            "error_certificate": error_certificate,
-            "data_err": 0.0,
-            "pred_err": 0.0,
-            "pred_eval": trans_eval,
-            "trans_eval": trans_eval,
-        }
-
-    async def _incremental_query_step(
-        self,
-        q_name: str,
-        inc_round: int,
-        eval_results: list,
-        error_certificate: float,
-    ) -> dict[str, Any] | None:
-
-        active_external_features = self.data_manager.rewrite_rules[q_name][
-            "active_external_features"
-        ]
-        candidate_kind = self.data_manager.rewrite_rules[q_name]["candidate"]
-
-        await self.data_manager.sync_sigma_satisfied_data_features(
-            q_name=q_name,
-            tag="init",
-            stream_idx=inc_round,
-            enable_cache=self.enable_cache,
-        )
-
-        self._coreset_maintainer.expand_query_coreset(
-            q_name=q_name, inc_round=inc_round
-        )
-
-        train_X = self._select_candidate_features(
-            ldb_data=self.data_manager.coresets[q_name]["ldb_data"],
-            active_external_features=active_external_features,
-            candidate_kind=candidate_kind,
-            eligible_base_features=self.data_manager.relevant_base_features.get(
-                q_name
-            ),
-        )
-        train_Y = self.data_manager.coresets[q_name]["labels"].astype(int)
-        sample_weight = None
-        test_X_li = [
-            self._select_candidate_features(
-                ldb_data=self.data_manager.sigma_satisfied_data[i][q_name][
-                    "ldb_data"
-                ],
-                active_external_features=active_external_features,
-                candidate_kind=candidate_kind,
-                eligible_base_features=(
-                    self.data_manager.relevant_base_features.get(q_name)
-                ),
-            )
-            if not self.data_manager.sigma_satisfied_data[i][q_name][
-                "ldb_data"
-            ].df.empty
-            else pd.DataFrame(columns=train_X.columns)
-            for i in range(inc_round + 1)
-        ]
-        # certificate-only timing (user order 2026-11-22): label
-        # propagation + error-bound/threshold math exist solely to compute
-        # the reoptimization certificate; the dynamic-evolving table runs
-        # direct reuse by default, so this time is marked for exclusion
-        # (rule application / trans_eval below are the reuse work itself).
-        t_cert0 = time()
-        if not self.queries[q_name].Ps:
-            # Pure-structural branch (user order 2026-11-24): no
-            # semantic features exist to propagate on; labels are
-            # all-True by Sigma semantics (the empty-X propagation
-            # below was the cars-Q6 face-branch crash site).
-            pred_Y_li = self._pure_structural_passthrough_labels(
-                q_name, range(inc_round + 1)
-            )
-        else:
-            _, pred_Y_li = perform_label_propagation(
-                train_X,
-                train_Y,
-                test_X_li,
-                sample_weight=sample_weight,
-            )
-
-        self.data_manager.sigma_satisfied_data[inc_round][q_name][
-            "propagated_labels"
-        ] = pred_Y_li[-1]
-        prev_prop_Y_li: list[pd.Series] = []
-        for i in range(inc_round + 1):
-            stream_record = self.data_manager.sigma_satisfied_data[i][q_name]
-            if stream_record["ldb_data"].df.empty:
-                prev_prop_Y_li.append(pd.Series(dtype=int))
-                continue
-            propagated_labels = stream_record["propagated_labels"]
-            if propagated_labels is None:
-                raise ValueError(
-                    f"Propagated labels are missing for query '{q_name}' "
-                    f"in stream-{i}."
-                )
-            prev_prop_Y_li.append(propagated_labels)
-
-        true_selectivity = \
-            self.data_manager.sigma_satisfied_data[inc_round][q_name]["accumulated_true_selectivity"]
-        if true_selectivity is None:
+        if missing:
             raise ValueError(
-                f"True selectivity is missing for query '{q_name}' "
-                f"in stream-{inc_round}."
+                f"Missing initial error certificates for {missing}"
             )
-        ss_data_obj = self.data_manager.sigma_satisfied_data
-        data_err, pred_err, error_bound, b_new = compute_inc_error_certificate(
-            prev_prop_Y_li=prev_prop_Y_li,
-            prop_Y_li=pred_Y_li,
-            error_certificate=error_certificate,
-            true_selectivity=true_selectivity,
-            sigma_size_prev=ss_data_obj[inc_round - 1][q_name]["candidate_size"],
-            sigma_size_curr=ss_data_obj[inc_round][q_name]["candidate_size"],
-            selected_tp=len(ss_data_obj[inc_round - 1][q_name]["selected_data"])
-        )
-        err_certificate = data_err + pred_err
-        logger.info(
-            "Inc-Round %s, Query %s: Data error: %.4f, Prediction error: %.4f, "
-            "Error bound: %.4f",
-            inc_round,
-            q_name,
-            data_err,
-            pred_err,
-            error_bound,
-        )
-        prev_err_certificate = (
-            eval_results[-1]["eval_results"][q_name]["error_certificate"]
-            if eval_results
-            else 0.0
-        )
-        err_certificate += prev_err_certificate * 0.5
-        reoptimization_threshold = compute_inc_reoptimization_threshold(
-            prev_prop_Y_li=prev_prop_Y_li,
-            delta=self.delta,
-        )
-        logger.info(
-            "Inc-Round %s, Query %s: Est. error certificate: %.4f "
-            "(adaptive threshold: %.4f)",
-            inc_round,
-            q_name,
-            err_certificate,
-            reoptimization_threshold,
-        )
-        logger.info(
-            "Inc-Round %s, Query %s: certificate computation (label "
-            "propagation + error bound) took %.3f s — excluded from the "
-            "dynamic-evolving reuse-table Time",
-            inc_round,
-            q_name,
-            time() - t_cert0,
-        )
 
-        # Evaluate the UNCHANGED pre-update rewrite on the updated candidate
-        # set BEFORE the refresh decision. trans_eval["Err"] is Err_new -- the
-        # old rewrite's 0-1 error on the new data -- measured on every round
-        # (including ones about to be refreshed) so the dynamic certificate's
-        # pre-refresh slack is always observed.
-        if not self.queries[q_name].Ps:
-            trans_Y_li = self._pure_structural_passthrough_labels(
-                q_name, range(inc_round + 1)
+        manager = self.data_manager
+        pool, reason = check_finite_pool(self, error_certificates, groups)
+        anchors = {}
+        rounds = []
+        for step, ratio in enumerate(self.dynamic_setting):
+            started = time()
+            population_usage = Counter()
+            results = {}
+            changed = set()
+            for b, query in self.queries.items():
+                record = manager.sigma_satisfied_data[step][b]
+                if step and record["candidate_size"]:
+                    changed.add(b)
+                    if query.Ps:
+                        population_usage.update(
+                            await manager.sync_sigma_satisfied_data_features(
+                                q_name=b,
+                                tag="init",
+                                stream_idx=step,
+                                enable_cache=self.enable_cache,
+                            )
+                        )
+                        if self.config.get("enable_coreset_expansion", True):
+                            self._coreset_maintainer.expand_query_coreset(
+                                q_name=b, inc_round=step
+                            )
+                frozen, outputs, pred_eval = self._evaluate_prefix(
+                    b, step, propagate=step > 0 and b in changed
+                )
+                if step == 0:
+                    anchors[b] = Snapshot(
+                        0,
+                        frozen["omega"],
+                        error_certificates[b] if query.Ps else 0.0,
+                        outputs,
+                    )
+                terms = transfer_terms(anchors[b], step, pool.get(b), reason)
+                evidence = compute_inc_error_certificate(
+                    anchors[b],
+                    outputs,
+                    frozen["omega"],
+                    len(frozen["retrieved_data"]),
+                    u=terms["u"],
+                )
+                evidence.update(terms)
+                if not query.Ps:
+                    # An exact Sigma-only branch needs no labels or refresh.
+                    evidence.update(
+                        transfer="exact_structural",
+                        u=0.0,
+                        data_err=0.0,
+                        error_certificate=0.0,
+                        B_new=0.0,
+                    )
+                bound = evidence["B_new"]
+                psi = compute_error_bound(bound, evidence["r"])
+                if evidence["retained_flips"]:
+                    changed.add(b)
+                results[b] = {
+                    **evidence,
+                    "reoptimization_threshold": eta,
+                    "pre_refresh_eval": frozen,
+                    "pred_eval": pred_eval,
+                    "trans_eval": frozen,
+                    "post_B": bound,
+                    "psi": psi,
+                    "slack": bound - frozen["scope_error"],
+                    "refreshed": False,
+                }
+                logger.info(
+                    "Dynamic certificate for query '%s' in stream-%s: "
+                    "B_new=%.4f, Err_new=%.4f, slack=%.4f, Psi_new=%.4f, "
+                    "r_new=%.4f, |Omega|=%s, F1_reuse=%.4f.",
+                    b,
+                    step,
+                    bound,
+                    frozen["scope_error"],
+                    bound - frozen["scope_error"],
+                    psi,
+                    evidence["r"],
+                    frozen["omega"],
+                    frozen["scope_f1"],
+                )
+
+            pre = query_evidence(manager, ucqs, step, results)
+            if step == 0:
+                initial = pre
+                continue
+            failed = [
+                name
+                for name, branches in groups.items()
+                if changed.intersection(branches) and pre[name]["B"] > eta
+            ]
+            # Refit every learned input of a failed query exactly once.
+            # All consumers of a shared input get a fresh assembled result.
+            targets = {
+                b
+                for name in failed
+                for b in groups[name]
+                if self.queries[b].Ps and results[b]["omega"]
+            }
+            rebuilt = {}
+            if targets and not force:
+                if refresh is None:
+                    raise RuntimeError("Selective refresh requires a workload")
+                rebuilt = await refresh(step, targets)
+                if rebuilt.keys() != targets:
+                    raise RuntimeError("Incomplete selective refresh")
+                if pool and any(
+                    not 0
+                    < cert.get("alpha", 0)
+                    <= branch_shift_budget(self.delta, groups, b)
+                    for b, cert in rebuilt.items()
+                ):
+                    # A custom refit may spend the whole static budget. Drop
+                    # shift terms for the mixed post-state and later steps.
+                    pool, reason = {}, "refresh_budget_mismatch"
+                    for b, res in results.items():
+                        if (
+                            b not in rebuilt
+                            and res["transfer"] == "finite_pool"
+                        ):
+                            res["post_u"] = 1.0
+                            res["post_transfer"] = reason
+                            res["post_B"] = min(
+                                1.0,
+                                (
+                                    res["anchor_omega"] * res["anchor_B"]
+                                    + res["retained_flips"]
+                                    + res["added"]
+                                )
+                                / res["omega"],
+                            )
+                for b, certificate in rebuilt.items():
+                    final, outputs, _ = self._evaluate_prefix(b, step)
+                    # Built-in refits certify the merged scope. Replaying the
+                    # published rule stream by stream must give the same keys.
+                    verify = certificate.get("refresh_level") == "rewrite"
+                    expected = certificate.pop("certified_keys", None)
+                    if (verify or expected is not None) and (
+                        expected != final["retrieved_data"]
+                    ):
+                        raise RuntimeError(
+                            f"Published rewrite for {b} differs from its "
+                            "certificate"
+                        )
+                    anchors[b] = Snapshot(
+                        step, final["omega"], certificate["B"], outputs
+                    )
+                    results[b].update(
+                        trans_eval=final,
+                        refreshed=True,
+                        recertification=certificate,
+                        post_B=certificate["B"],
+                    )
+            post = (
+                query_evidence(manager, ucqs, step, results, post=True)
+                if rebuilt
+                else pre
+            )
+            refreshed = [
+                name
+                for name, branches in groups.items()
+                if rebuilt.keys() & set(branches)
+            ]
+            rounds.append(
+                {
+                    "inc_round": step,
+                    "inc_ratio": ratio,
+                    "eval_time": time() - started,
+                    "population_usage": dict(population_usage),
+                    "eval_results": results,
+                    "eta": eta,
+                    "force_reuse": force,
+                    "failed_queries": failed,
+                    "affected_queries": [
+                        name
+                        for name, branches in groups.items()
+                        if changed.intersection(branches)
+                    ],
+                    "refreshed_queries": refreshed,
+                    "refresh_level": "rewrite" if rebuilt else "none",
+                    "post_refresh_above_eta": [
+                        name for name in refreshed if post[name]["B"] > eta
+                    ],
+                    "pre_refresh": pre,
+                    "post_refresh": post,
+                    "initial": initial,
+                }
+            )
+        return False, rounds
+
+    def _evaluate_prefix(self, b, step, *, propagate=False):
+        """Apply the frozen rewrite. Propagation is for maintenance only."""
+        manager = self.data_manager
+        query = self.queries[b]
+        records = [
+            batch[b] for batch in manager.sigma_satisfied_data[: step + 1]
+        ]
+
+        def evaluate(labels):
+            return manager.eval_query_quality(
+                q_name=b,
+                selected_cols=query.selected,
+                stream_idx=step,
+                pred_labels=labels,
+            )
+
+        propagated = None
+        if not query.Ps:
+            labels = self._pure_structural_passthrough_labels(
+                b, range(step + 1)
             )
         else:
-            trans_Y_li = [
-                apply_rules(
-                    self.data_manager.rewrite_rules[q_name]["ucq"],
-                    encode_features(test_X_li[i]),
+            rule = manager.rewrite_rules[b]
+
+            def select(data):
+                features = self._select_candidate_features(
+                    data,
+                    rule["active_external_features"],
+                    rule["candidate"],
+                    manager.relevant_base_features.get(b),
                 )
-                for i in range(inc_round + 1)
+                return encode_features(features, rule.get("category_maps"))
+
+            frames = [
+                select(record["ldb_data"])
+                if len(record["ldb_data"].df)
+                else pd.DataFrame()
+                for record in records
             ]
-        trans_eval = self.data_manager.eval_query_quality(
-            q_name=q_name,
-            selected_cols=self.queries[q_name].selected,
-            stream_idx=inc_round,
-            pred_labels=trans_Y_li,
+            labels = [
+                apply_rules(rule["ucq"], frame)
+                if len(frame)
+                else pd.Series(dtype=int)
+                for frame in frames
+            ]
+            if propagate:
+                coreset = manager.coresets[b]
+                train = select(coreset["ldb_data"])
+                if not train.empty:
+                    _, propagated = perform_label_propagation(
+                        train, coreset["labels"].astype(int), frames
+                    )
+                    for rec, values in zip(records, propagated, strict=True):
+                        rec["propagated_labels"] = values
+        frozen = evaluate(labels)
+        frozen.update(scope_quality(records, frozen, query.selected))
+        return (
+            frozen,
+            tuple(v.to_numpy(dtype=bool, copy=True) for v in labels),
+            evaluate(propagated) if propagated is not None else frozen,
         )
-        err_new = trans_eval["Err"]
-        logger.info(
-            "Dynamic certificate for query '%s' in stream-%s: "
-            "B_new=%.4f, Err_new=%.4f, slack=%.4f, Phi_new=%.4f, "
-            "pi_new=%.4f, |Omega|=%s, F1_reuse=%.4f.",
-            q_name,
-            inc_round,
-            b_new,
-            err_new,
-            b_new - err_new,
-            error_bound,
-            true_selectivity,
-            trans_eval["omega"],
-            trans_eval["f1"],
-        )
-
-        if err_certificate >= reoptimization_threshold:
-            if os.environ.get("LDB_FORCE_REUSE", "0") != "1":
-                return None
-            # User ruling 2026-11-22 (dynamic-evolving table): record the
-            # frozen-rule reuse outcome regardless of the reoptimization
-            # gate. The reuse evaluation (trans_eval / F1_reuse) is already
-            # computed above; fall through so the query reports it instead
-            # of discarding the whole incremental step. Default env-off
-            # keeps the gate's abort semantics for everyone else.
-            logger.info(
-                "Inc-Round %s, Query %s: certificate %.4f >= threshold %.4f "
-                "— gate crossed; LDB_FORCE_REUSE=1 records the reuse "
-                "outcome anyway.",
-                inc_round,
-                q_name,
-                err_certificate,
-                reoptimization_threshold,
-            )
-
-        return {
-            "error_certificate": err_certificate,
-            "reoptimization_threshold": reoptimization_threshold,
-            "data_err": data_err,
-            "pred_err": pred_err,
-            "pred_eval": self.data_manager.eval_query_quality(
-                q_name=q_name,
-                selected_cols=self.queries[q_name].selected,
-                stream_idx=inc_round,
-                pred_labels=pred_Y_li,
-            ),
-            "trans_eval": trans_eval,
-        }
 
     def memory_cost(self, obj: pd.DataFrame | pd.Series) -> float:
         usage = obj.memory_usage(deep=True)
@@ -1516,7 +1493,8 @@ def perform_label_propagation(
 ) -> tuple[RandomForestClassifier, list[pd.Series]]:
 
     # Train the classifier on the training data.
-    train_X_proc = encode_features(train_X)
+    maps = category_maps(train_X)
+    train_X_proc = encode_features(train_X, maps)
     clf = train_classifier(
         train_X_proc,
         train_Y,
@@ -1531,79 +1509,12 @@ def perform_label_propagation(
         if test_X_li[i].empty:
             pred_Y_li.append(pd.Series(dtype=int))
             continue
-        test_X_proc = encode_features(test_X_li[i])
+        test_X_proc = encode_features(test_X_li[i], maps)
         pred_Y_li.append(
             pd.Series(clf.predict(test_X_proc), index=test_X_li[i].index)
         )
 
     return clf, pred_Y_li
-
-
-def compute_inc_reoptimization_threshold(
-    prev_prop_Y_li: list[pd.Series], delta: float
-) -> float:
-    """Derive a drift threshold from stream growth and shared sample size."""
-    if not 0 < delta < 1:
-        raise ValueError("Delta must be between 0 and 1.")
-    if len(prev_prop_Y_li) < 2:
-        return float("inf")
-
-    current_size = sum(len(labels) for labels in prev_prop_Y_li)
-    previous_size = current_size - len(prev_prop_Y_li[-1])
-    if current_size == 0 or previous_size == 0:
-        return float("inf")
-
-    data_fraction = len(prev_prop_Y_li[-1]) / current_size
-    confidence_margin = math.sqrt(math.log(2 / delta) / (2 * previous_size))
-    return data_fraction + confidence_margin
-
-
-def compute_inc_error_certificate(
-    prev_prop_Y_li: list[pd.Series],
-    prop_Y_li: list[pd.Series],
-    error_certificate: float,
-    true_selectivity: float,
-    sigma_size_prev: int,
-    sigma_size_curr: int,
-    selected_tp: int,
-) -> tuple[float, float, float, float]:
-    assert len(prev_prop_Y_li) == len(prop_Y_li), (
-        f"Length of prev_prop_Y_li and prop_Y_li must be the same. "
-        f"Got {len(prev_prop_Y_li)} and {len(prop_Y_li)}."
-    )
-
-    if len(prop_Y_li) == 1:
-        # The first iteration introduces no error; B_new is trivially 0.
-        return 0.0, 0.0, 0.0, 0.0
-
-    # Data error = |D_{added}| / |D_{total}|.
-    curr_data_size = sum(
-        [len(prev_prop_Y_li[i]) for i in range(len(prev_prop_Y_li))]
-    )
-    prev_data_size = curr_data_size - len(prev_prop_Y_li[-1])
-    new_data_size = len(prev_prop_Y_li[-1])
-    if curr_data_size == 0:
-        return 0.0, 0.0, 0.0, 0.0
-    # data_err = new_data_size / curr_data_size
-    data_err = sigma_size_curr / (sigma_size_prev + sigma_size_curr)
-    # if prev_data_size == 0:
-    #     return data_err, 0.0, 0.0, data_err
-
-    # Prediction error = |Err_{shared}| / |D_{total}|.
-    pred_err = 0.0
-    for i in range(len(prev_prop_Y_li) - 1):
-        pred_err += sum(prev_prop_Y_li[i] != prop_Y_li[i])
-    pred_err /= (curr_data_size + selected_tp)
-
-    # B_new = min(1, 
-    #             prev_data_size / curr_data_size * error_certificate + \
-    #                 data_err + pred_err)
-    B_new = min(1, 
-                sigma_size_prev / ((sigma_size_prev + sigma_size_curr)) \
-                    * error_certificate + data_err + pred_err)
-    error_bound = compute_error_bound(B_new, true_selectivity)
-
-    return data_err, pred_err, error_bound, B_new
 
 
 def compute_error_bound(B: float, pi: float) -> float:

@@ -11,7 +11,6 @@ from typing import Protocol, cast
 
 import numpy as np
 import pandas as pd
-from sklearn.calibration import LabelEncoder
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier
@@ -56,16 +55,35 @@ def class_balanced_sample_weights(
     return weights
 
 
-def encode_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Encode categorical variables."""
-    df_proc = df.copy()
-    for col in df_proc.select_dtypes(include=["object"]).columns:
-        encoded = np.asarray(
-            LabelEncoder().fit_transform(df_proc[col].astype(str)),
-            dtype=np.int64,
-        )
-        df_proc[col] = pd.Series(encoded, index=df_proc.index, dtype=int)
-    return df_proc
+def category_maps(
+    df: pd.DataFrame, cache: dict[str, dict[str, int]] | None = None
+) -> dict[str, dict[str, int]]:
+    """Fit lexicographic codes. Share a cache only across the same rows."""
+    if cache is None:
+        cache = {}
+    for col, dtype in df.dtypes.items():
+        if col not in cache and (
+            pd.api.types.is_string_dtype(dtype)
+            or isinstance(dtype, pd.CategoricalDtype)
+        ):
+            values = sorted(df[col].astype(str).unique())
+            cache[col] = {value: i for i, value in enumerate(values)}
+    return {col: codes for col, codes in cache.items() if col in df}
+
+
+def encode_features(
+    df: pd.DataFrame, maps: dict[str, dict[str, int]] | None = None
+) -> pd.DataFrame:
+    """Keep a fitted rule's codes stable. Unseen categories get -1."""
+    if maps is None:
+        maps = category_maps(df)
+    if not maps:
+        return df
+    encoded = df.copy(deep=False)
+    for col, codes in maps.items():
+        if col in df:
+            encoded[col] = df[col].astype(str).map(codes).fillna(-1).astype(int)
+    return encoded
 
 
 def norm_features(df: pd.DataFrame) -> pd.DataFrame:

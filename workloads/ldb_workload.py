@@ -5,18 +5,21 @@
 import copy
 import logging
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field
+from fractions import Fraction
+from math import comb
 from pathlib import Path
 from time import time
 from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.stats import hypergeom
 
 from data_structure import LdbDataManager, SemCQ, SemUCQ
-from data_structure.annotation_sampling import AnnotationSelection
-from data_structure.ldb_data import LdbData
+from data_structure.annotation_sampling import (
+    AnnotationSelection,
+    AnnotationStratumSample,
+)
 from llm import LdbLLMClient
 from workloads.config_schema import validate_workload_config
 from workloads.core.coreset_maintainer import CoresetMaintainer
@@ -25,10 +28,6 @@ from workloads.core.preprocessing import Preprocessing
 from workloads.core.query_execution import QueryExecution
 from workloads.core.reporting import Reporting
 from workloads.core.ucq_exec import flatten_sem_queries
-from workloads.utils import (
-    apply_rules,
-    encode_features,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +47,7 @@ class LiteDBXRuntimeSnapshot:
     feature_pipeline: FeaturePipeline
     coreset_maintainer: CoresetMaintainer
     query_execution: QueryExecution
+    calibration: dict = field(default_factory=dict)
 
 
 def experiment_checkpoint_path(
@@ -206,7 +206,7 @@ class LdbWorkload:
     # ------------------------------------------------------------------
 
     async def run_partial_evaluation(
-        self, debug: bool = False
+        self, debug: bool = False, *, certificate: bool = False
     ) -> tuple[
         dict,
         dict[str, Any],
@@ -222,8 +222,20 @@ class LdbWorkload:
         phase_bounds: dict[str, tuple[float, float]] = {}
 
         phase_start = time()
+        self.data_manager.begin_build(self.enable_cache)
         self.data_manager.init_data_stream()
         self.data_manager.init_sigma_satisfied_data()
+        for name, query in self.queries.items():
+            if (
+                query.Ps
+                and not self.data_manager.sigma_satisfied_data[0][name][
+                    "candidate_size"
+                ]
+            ):
+                raise ValueError(
+                    f"{self.scenario}/{name}: no candidates in the initial "
+                    "Sigma partition. Check the input split before fitting."
+                )
         if os.environ.get("LDB_DISABLE_PREFILTER") == "1":
             # R3.D13 variant run: skip the LLM prefilter UCQ stage and mirror
             # the zero-suggestion downstream state (no base features eligible)
@@ -240,11 +252,19 @@ class LdbWorkload:
         step_start = phase_start
         await self._feature_pipeline.construct_feature_space()
         annotation_start = time()
+        # Only the certified arm reserves ceil(0.3 * budget) for verification.
+        # Its training set cannot be retried after looking at discarded labels.
+        train_budget = self.b_lab * 7 // 10 if certificate else self.b_lab
+        if certificate and train_budget < 1:
+            raise ValueError(
+                "Certification requires a training and a validation label"
+            )
         annotation_selections = await self.data_manager.acquire_annotation(
-            b_lab=self.b_lab,
+            b_lab=train_budget,
             seed=self.random_seed,
             use_hitl=self.enable_hitl,
             enable_cache=self.enable_cache,
+            retry_single_class=not certificate,
         )
         annotation_end = time()
         durations["coreset_annotation"] = annotation_end - annotation_start
@@ -266,6 +286,10 @@ class LdbWorkload:
             coreset_maintainer=probe_coreset_maintainer,
             query_execution=probe_query_execution,
         )
+        if certificate:
+            annotation_selections = await self._freeze_and_verify(
+                probe_snapshot
+            )
         await self.data_manager.init_coreset(
             annotation_selections=annotation_selections,
             use_hitl=self.enable_hitl,
@@ -356,19 +380,10 @@ class LdbWorkload:
         rerun: bool,
         incremental_results: list,
     ) -> dict[str, pd.DataFrame]:
-        """Replace the partial-eval tables when incremental evaluation ran.
-
-        The answer basis is the FINAL accumulated retrieval state: the
-        last inc round's trans_eval frames aggregate streams 0..k (see
-        SigmaSatisfiedData._collect_quality_sets), so the last entry
-        wins. ``rerun=True`` means a step demanded full re-execution and
-        incremental_processing returned no valid results ([]); the
-        partial-eval tables stand. Frames carry whatever columns the
-        per-query Sigma frames have (base + enriched llm_label_*); all
-        consumers are name-based, so no schema normalization happens
-        (user order 2026-11-19).
-        """
-        if rerun or not incremental_results:
+        """Only the final, published snapshot can answer a dynamic run."""
+        if rerun or len(incremental_results) != len(self.dynamic_setting) - 1:
+            raise RuntimeError("Incremental evaluation did not finish")
+        if not incremental_results:
             return retrieved_tables
         last_round = incremental_results[-1]["eval_results"]
         return {
@@ -376,10 +391,36 @@ class LdbWorkload:
             for q_name in self.queries
         }
 
+    def _prefix_truth(self, step: int) -> dict[str, pd.DataFrame]:
+        """Reconstruct gold branch rows for evaluation only, before LIMIT."""
+        truth = {}
+        for name in self.queries:
+            parts = []
+            for batch in self.data_manager.sigma_satisfied_data[: step + 1]:
+                rec = batch[name]
+                for frame, labels in (
+                    (rec["ldb_data"].df, rec["labels"]),
+                    (rec["selected_data"], rec["selected_labels"]),
+                    (rec["discarded_data"], rec["discarded_labels"]),
+                ):
+                    if len(labels):
+                        parts.append(frame.iloc[labels.to_numpy(dtype=bool)])
+            truth[name] = (
+                pd.concat(parts, ignore_index=True)
+                if parts
+                else rec["ldb_data"].df.head(0)
+            )
+        return truth
+
     def evaluate_ucqs(
-        self, tables: dict[str, pd.DataFrame]
+        self, tables: dict[str, pd.DataFrame], *, step: int = -1
     ) -> dict[str, dict[str, Any]]:
-        """Assemble and score every SemUCQ answer against its gt_path."""
+        """Score prefixes locally and full answers against official GT."""
+        if step == -1:
+            step = len(self.dynamic_setting) - 1
+        prefix = (
+            self._prefix_truth(step) if self.dynamic_setting[step] < 1 else None
+        )
         results: dict[str, dict[str, Any]] = {}
         for name, ucq in self.ucqs.items():
             missing = [b for b in ucq.queries if b not in tables]
@@ -389,7 +430,14 @@ class LdbWorkload:
                     "were not exported."
                 )
             answer = ucq.assembler({b: tables[b] for b in ucq.queries})
-            metrics = ucq.evaluator(answer, ucq.gt_path)
+            if prefix is None:
+                gold = ucq.gt_path
+            elif len(ucq.queries) == 1:
+                # Keep ALL positives for limit-aware recall and tied extrema.
+                gold = prefix[next(iter(ucq.queries))]
+            else:
+                gold = ucq.assembler({b: prefix[b] for b in ucq.queries})
+            metrics = ucq.evaluator(answer, gold)
             logger.info(
                 "SemUCQ '%s' answer evaluated: kind=%s quality=%s",
                 name,
@@ -413,47 +461,15 @@ class LdbWorkload:
         self, q_name: str, stream_idx: int, B: float
     ) -> float:
         """Compute the error bound for a given query and stream index."""
-        pi = self.data_manager.sigma_satisfied_data[stream_idx][q_name][
-            "accumulated_true_selectivity"
-        ]
-        if pi is None:
-            raise ValueError(
-                f"True selectivity for query '{q_name}' in stream "
-                f"{stream_idx} is not available."
-            )
-        logger.info(
-            "Computing error bound for query '%s' in stream %d: "
-            "B=%.4f, pi=%.4f",
-            q_name,
-            stream_idx,
-            B,
-            pi,
-        )
-        return self.error_bound(B, pi)
+        if stream_idx != 0:
+            raise ValueError("Use the return rate from the updated snapshot")
+        return self.error_bound(B, self.certificate_details[q_name]["r"])
 
-    async def estimate_error_certificates(
-        self,
-        probe_snapshot: LiteDBXRuntimeSnapshot,
-        final_retrieved_data: dict[str, set[tuple]],
-        selection_ratio: float,
-    ) -> dict[str, float]:
-        """Estimate the full-scope 0-1 error certificate."""
-
-        error_certificates = {}
-
-        # Update the annotation selections.
-        (
-            annotation_selections,
-            annotation_data_T,
-            annotation_labels_T,
-            annotation_data_V,
-            annotation_labels_V,
-        ) = self.split_annotations(
-            ldb_snapshot=probe_snapshot,
-            selection_ratio=selection_ratio,
-        )
-
-        # Use the new annotation to construct the remaining workflow of LiteDBX.
+    async def _freeze_and_verify(
+        self, probe_snapshot: LiteDBXRuntimeSnapshot
+    ) -> dict[str, AnnotationSelection]:
+        """Fit on T only, then sample V from the untouched remaining scope."""
+        annotation_selections = probe_snapshot.annotation_selections
         await probe_snapshot.data_manager.init_coreset(
             annotation_selections=annotation_selections,
             use_hitl=self.enable_hitl,
@@ -470,7 +486,7 @@ class LdbWorkload:
             probe_snapshot.coreset_maintainer.expand_coresets(inc_round=0)
         (
             probe_retrieved_data,
-            _,  # retrieved frames: unused, certificate math is set-based
+            probe_frames,
             _,
         ) = await probe_snapshot.query_execution.execute_queries(
             enable_rewrite=self.enable_rewrite,
@@ -478,276 +494,127 @@ class LdbWorkload:
             debug=False,
         )
 
-        for q_name in self.queries:
-            # Sync the new features for annotated samples and apply the UCQ.
-            (
-                pred_labels_T,
-                pred_labels_V,
-            ) = await self.sync_annotations_and_apply_rules(
-                q_name=q_name,
-                ldb_snapshot=probe_snapshot,
-                annotation_data_T=annotation_data_T[q_name],
-                annotation_data_V=annotation_data_V[q_name],
-            )
-
-            error_certificates[q_name] = await self.estimate_error_certificate(
-                q_name=q_name,
-                ldb_snapshot=probe_snapshot,
-                annotation_labels_T=annotation_labels_T[q_name],
-                annotation_labels_V=annotation_labels_V[q_name],
-                pred_labels_T=pred_labels_T,
-                pred_labels_V=pred_labels_V,
-                probe_retrieved_data=probe_retrieved_data[q_name],
-                final_retrieved_data=final_retrieved_data[q_name],
-            )
-
-        return error_certificates
-
-    async def estimate_error_certificate(
-        self,
-        q_name: str,
-        ldb_snapshot: LiteDBXRuntimeSnapshot,
-        annotation_labels_T: pd.Series,
-        annotation_labels_V: pd.Series,
-        pred_labels_T: pd.Series,
-        pred_labels_V: pd.Series,
-        probe_retrieved_data: set[tuple],
-        final_retrieved_data: set[tuple],
-    ) -> float:
-        """
-        Return:
-            Bi := min{ 1, di + Ui }
-
-        Where:
-            Sigma(D) := post-refinement candidate set (candidate_size); the
-                        set the learned rule operates on and the only set the
-                        verification split V samples, so the capture-
-                        recapture is scoped to it. Discarded rows fall outside
-                        this universe; refinement is expected to be sound
-                        (introduced_fn = 0) so the candidate F1 the bound
-                        addresses equals the global F1 the evaluation reports.
-            di := INDICATOR( Sigma(D), hat(qT) != qT ) / |Sigma(D)|
-            Ui := (e^init + K^+) / |Sigma(D)|
-            e_init := SUM(T, INDICATOR( hat(qT) != Y ) )
-            xi := SUM( V, INDICATOR( hat(qV) != Y ) )
-            alphai := delta / |Q^S|
-            Mi := |Sigma(D) setminus T|
-            hi := |V|
-
-            X(k) := random variable sampled from Hypergeom(Mi, k, hi)
-                    0 <= k <= Mi
-            F(X(k)) := P(X(k) <= xi)
-            K+ := the max k such that F(X(k)) > alphai.
-        """
-
-        if len(annotation_labels_T) != len(pred_labels_T):
-            raise ValueError(
-                f"Length mismatch for training labels and predictions: "
-                f"{len(annotation_labels_T)} vs {len(pred_labels_T)}"
-            )
-        if len(annotation_labels_V) != len(pred_labels_V):
-            raise ValueError(
-                f"Length mismatch for verification labels and predictions: "
-                f"{len(annotation_labels_V)} vs {len(pred_labels_V)}"
-            )
-
-        sigma_D = ldb_snapshot.data_manager.sigma_satisfied_data[0][q_name]
-        # Certifiable universe = post-refinement candidate set (candidate_size):
-        # the set the learned rule operates on and the verification split V
-        # samples. Invariant to the annotation row-shuffling that empties
-        # ldb_data/selected_data by snapshot time. Discarded rows fall outside
-        # this universe; refinement is expected to be sound (introduced_fn = 0)
-        # so the candidate F1 the bound addresses equals the global F1 the
-        # evaluation reports. introduced_fn is logged per query so any unsound
-        # refinement is visible in the run output.
-        sigma_D_size = sigma_D["candidate_size"]
-
-        d = len(probe_retrieved_data ^ final_retrieved_data) / sigma_D_size
-        e_init = (annotation_labels_T != pred_labels_T).sum()
-        x = (annotation_labels_V != pred_labels_V).sum()
-        alpha = self.delta / len(self.queries)
-        Mi = sigma_D_size - len(annotation_labels_T)
-        hi = len(annotation_labels_V)
-
-        if Mi <= 0 or float(hypergeom.cdf(x, M=Mi, n=0, N=hi)) <= alpha:
-            k_plus = 0
-        else:
-            lb, ub = 0, Mi
-            while lb < ub:
-                mid = (lb + ub + 1) // 2
-                if float(hypergeom.cdf(x, M=Mi, n=mid, N=hi)) > alpha:
-                    lb = mid
-                else:
-                    ub = mid - 1
-            k_plus = lb
-
-        U = (e_init + k_plus) / sigma_D_size
-
-        logger.info(
-            "Error certificate estimation for query '%s': "
-            "d=%.4f, e_init=%d, x=%d, alpha=%.4f, Mi=%d, "
-            "hi=%d, k_plus=%d, U=%.4f",
-            q_name,
-            d,
-            e_init,
-            x,
-            alpha,
-            Mi,
-            hi,
-            k_plus,
-            U,
-        )
-
-
-        return float(min(1.0, d + U))
-
-    def acquire_annotated_samples(
-        self,
-        q_name: str,
-        ldb_snapshot: LiteDBXRuntimeSnapshot,
-        annotation_selection: AnnotationSelection,
-    ) -> tuple[pd.DataFrame, pd.Series]:
-        """Acquire the annotated samples for each query from the snapshot."""
-
-        annotated_indices = annotation_selection.indices
-        record = ldb_snapshot.data_manager.sigma_satisfied_data[0][q_name]
-        record_data = record["ldb_data"].df.copy()
-        record_labels = record["labels"]
-        if record_labels is None:
-            raise ValueError(
-                f"Labels for query '{q_name}' are not available in the "
-                f"snapshot."
-            )
-
-        return record_data.loc[annotated_indices], record_labels.loc[
-            annotated_indices
-        ]
-
-    def split_annotations(
-        self,
-        ldb_snapshot: LiteDBXRuntimeSnapshot,
-        selection_ratio: float,
-    ) -> tuple[
-        dict[str, AnnotationSelection],
-        dict[str, LdbData],
-        dict[str, pd.Series],
-        dict[str, LdbData],
-        dict[str, pd.Series],
-    ]:
-        """Split each annotation selection into train and verify parts."""
-
-        rng = np.random.default_rng(self.random_seed)
-        annotation_data_T: dict[str, LdbData] = {}
-        annotation_labels_T: dict[str, pd.Series] = {}
-        annotation_data_V: dict[str, LdbData] = {}
-        annotation_labels_V: dict[str, pd.Series] = {}
-
-        for q_name, selection in list(
-            ldb_snapshot.annotation_selections.items()
-        ):
-            data_q, labels_q = self.acquire_annotated_samples(
-                q_name=q_name,
-                ldb_snapshot=ldb_snapshot,
-                annotation_selection=selection,
-            )
-
-            total = len(selection.indices)
-            selection_budget = min(int(total * selection_ratio + 0.5), total)
-
-            ldb_data_config = ldb_snapshot.data_manager.complete_dataset.config
-
-            if selection_budget >= total:
-                # Nothing held out: all rows train, verify split is empty.
-                annotation_data_T[q_name] = LdbData(
-                    df=data_q, config=ldb_data_config
+        # Evaluate the *frozen* deployed answers (including known-label
+        # bypasses). Re-extracting held-out features would change the rule.
+        rng = np.random.default_rng([self.random_seed, 1])
+        samples = {}
+        for name, selection in annotation_selections.items():
+            record = self.data_manager.sigma_satisfied_data[0][name]
+            frame = record["ldb_data"].df
+            train = selection.indices
+            remaining = frame.index.difference(train)
+            count = min(self.b_lab - len(train), len(remaining))
+            check = pd.Index(rng.choice(remaining, count, replace=False))
+            keys = frame[self.queries[name].selected]
+            if keys.duplicated().any():
+                raise ValueError(
+                    f"Non-unique certificate tuple keys for {name}"
                 )
-                annotation_labels_T[q_name] = labels_q
-                annotation_data_V[q_name] = LdbData(
-                    df=data_q.iloc[:0], config=ldb_data_config
+            frozen = probe_retrieved_data[name]
+
+            sample = train.append(check)
+            predictions = [
+                key in frozen
+                for key in keys.loc[sample].itertuples(index=False, name=None)
+            ]
+            mistakes = record["labels"].loc[sample].astype(bool) != predictions
+            probe_snapshot.calibration[name] = {
+                "frozen": frozen,
+                "frame": probe_frames[name],
+                "e_init": int(mistakes.loc[train].sum()),
+                "x": int(mistakes.loc[check].sum()),
+                "M": len(remaining),
+                "h": count,
+            }
+            # Conditional on T, it is a census stratum. Each sampled row
+            # in the complement represents |Omega - T| / |V| tuples.
+            if count and selection.strata:
+                samples[name] = AnnotationSelection(
+                    train.append(check),
+                    "stratified_random",
+                    (
+                        AnnotationStratumSample(len(train), train, train[:0]),
+                        AnnotationStratumSample(
+                            len(remaining), check[:0], check
+                        ),
+                    ),
                 )
-                annotation_labels_V[q_name] = labels_q.iloc[:0]
-                continue
-
-            # Uniformly choose which rows survive the verification split.
-            kept_positions = rng.choice(
-                total, size=selection_budget, replace=False
-            )
-            kept = set(selection.indices[kept_positions])
-
-            # Split the annotation rows into the kept (training) and discarded
-            # (verification) partitions, aligned with the surviving rows.
-            keep_mask = data_q.index.isin(kept)
-            annotation_data_T[q_name] = LdbData(
-                df=data_q[keep_mask], config=ldb_data_config
-            )
-            annotation_labels_T[q_name] = labels_q[keep_mask]
-            annotation_data_V[q_name] = LdbData(
-                df=data_q[~keep_mask], config=ldb_data_config
-            )
-            annotation_labels_V[q_name] = labels_q[~keep_mask]
-
-            # Rebuild each stratum, retaining only surviving anchor/random rows.
-            trimmed_strata = tuple(
-                replace(
-                    stratum,
-                    anchor_indices=stratum.anchor_indices[
-                        stratum.anchor_indices.isin(kept)
-                    ],
-                    random_indices=stratum.random_indices[
-                        stratum.random_indices.isin(kept)
-                    ],
+            else:
+                samples[name] = AnnotationSelection(
+                    train.append(check), "uniform"
                 )
-                for stratum in selection.strata
-            )
+        return samples
 
-            # Preserve the (already shuffled) order of the original selection.
-            ldb_snapshot.annotation_selections[q_name] = replace(
-                selection,
-                indices=selection.indices[selection.indices.isin(kept)],
-                strata=trimmed_strata,
-            )
-
-        return (
-            ldb_snapshot.annotation_selections,
-            annotation_data_T,
-            annotation_labels_T,
-            annotation_data_V,
-            annotation_labels_V,
-        )
-
-    async def sync_annotations_and_apply_rules(
+    async def estimate_error_certificates(
         self,
-        q_name: str,
-        ldb_snapshot: LiteDBXRuntimeSnapshot,
-        annotation_data_T: LdbData,
-        annotation_data_V: LdbData,
-    ) -> tuple[pd.Series, pd.Series]:
+        probe_snapshot: LiteDBXRuntimeSnapshot,
+        final_retrieved_data: dict[str, set[tuple]],
+        selection_ratio: float = 0.7,
+    ) -> dict[str, float]:
+        """Compare final answers with the frozen probe on the same keys."""
+        if selection_ratio != 0.7 or not probe_snapshot.calibration:
+            raise ValueError("Run a certified build with the 70/30 split first")
+        self.certificate_details = {}
+        for name, evidence in probe_snapshot.calibration.items():
+            scope = probe_snapshot.data_manager.sigma_satisfied_data[0][name]
+            size = scope["candidate_size"]
+            final = final_retrieved_data[name]
+            # Simultaneous over natural queries and all their branches.
+            # A shared branch uses the most restrictive allocation.
+            fanout = max(len(bs) for bs in self.ucq_map.values() if name in bs)
+            alpha = Fraction(str(self.delta)) / (len(self.ucqs) * fanout)
+            if getattr(self.data_manager, "finite_pool", None) is not None:
+                # Reserve the other half for the two shift tails.
+                alpha /= 2
+            m, h = evidence["M"], evidence["h"]
+            upper = self.remaining_error_limit(m, h, evidence["x"], alpha)
+            if not self.queries[name].Ps:
+                upper = 0  # exact structural pass-through
+            u = (evidence["e_init"] + upper) / size if size else 0.0
+            d = len(evidence["frozen"] ^ final) / size if size else 0.0
+            r = len(final) / size if size else 0.0
+            bound = min(1.0, u + d)
+            self.certificate_details[name] = {
+                "omega": size,
+                "train": size - m,
+                "h": h,
+                "alpha": float(alpha),
+                "e_init": evidence["e_init"],
+                "x": evidence["x"],
+                "k_plus": upper,
+                "U": u,
+                "d": d,
+                "B": bound,
+                "r": r,
+                "psi": self.error_bound(bound, r),
+            }
+            logger.info(
+                "Certificate %s: %s", name, self.certificate_details[name]
+            )
+        return {q: stats["B"] for q, stats in self.certificate_details.items()}
 
-        enriched_features = ldb_snapshot.data_manager.enriched_features[q_name]
-        ucq = ldb_snapshot.data_manager.rewrite_rules[q_name]["ucq"]
-
-        await annotation_data_T.sync_with_enriched_features(
-            enriched_features=enriched_features,
-            llm_client=self.llm_client,
-            is_remote=False,
-        )
-        await annotation_data_V.sync_with_enriched_features(
-            enriched_features=enriched_features,
-            llm_client=self.llm_client,
-            is_remote=False,
-        )
-
-        pred_labels_T = apply_rules(
-            rules=ucq,
-            df=encode_features(annotation_data_T.df),
-        )
-
-        pred_labels_V = apply_rules(
-            rules=ucq,
-            df=encode_features(annotation_data_V.df),
-        )
-
-        return pred_labels_T, pred_labels_V
+    @staticmethod
+    def remaining_error_limit(m: int, h: int, x: int, alpha: float) -> int:
+        """Largest k with P[Hypergeom(m, k, h) <= x] strictly above alpha."""
+        if not 0 <= x <= h <= m or not 0 < alpha < 1:
+            raise ValueError("Invalid finite-population certificate inputs")
+        if h == 0:
+            return m
+        # Exact integer comparison matters at the strict CDF boundary.
+        # Only h+1 terms at most, independent of the size of the dataset.
+        threshold = Fraction(str(alpha)) * comb(m, h)
+        lo, hi = 0, m
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            tail = sum(
+                comb(mid, j) * comb(m - mid, h - j)
+                for j in range(max(0, h - (m - mid)), min(x, mid) + 1)
+            )
+            if tail > threshold:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
 
     async def run_incremental_evaluation(
         self, error_certificates: dict[str, float]
@@ -758,12 +625,15 @@ class LdbWorkload:
             )
             return False, []
 
-        rerun, result = await self._query_execution.incremental_processing(
-            error_certificates=error_certificates
+        from functools import partial
+
+        from workloads.core.dynamic_refresh import refresh_rewrites
+
+        return await self._query_execution.incremental_processing(
+            error_certificates=error_certificates,
+            ucqs=self.ucqs,
+            refresh=partial(refresh_rewrites, self),
         )
-        if not result:
-            logger.info("No incremental processing results to report.")
-        return rerun, result
 
     def report_results(
         self, execution_trace: dict[str, Any], results: list[Any]

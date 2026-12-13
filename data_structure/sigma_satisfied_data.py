@@ -27,6 +27,7 @@ class SigmaRecord(TypedDict):
     selected_labels: pd.Series
     discarded_data: pd.DataFrame
     discarded_labels: pd.Series
+    prefilter_discards: int
     accumulated_true_selectivity: float | None
     candidate_size: int
 
@@ -84,6 +85,13 @@ class SigmaSatisfiedData(list[dict[str, SigmaRecord]]):
         data_dir: str,
     ) -> None:
         """Refine Sigma-satisfied data for one query across streams."""
+        first = self[0][q_name]
+        if ucq and queries[q_name].Ps and first["candidate_size"]:
+            # Never use later batches to fit a rule. Drop an optional
+            # prefilter that would leave no training candidates at all.
+            if not len(first["ldb_data"].sigma_retrieve_ucq(ucq)):
+                logger.warning("Skipping empty prefilter for %s", q_name)
+                return
         for stream_idx in range(len(self)):
             self.apply_query_sigma_and_build_ground_truth(
                 stream_idx=stream_idx,
@@ -367,6 +375,7 @@ class SigmaSatisfiedData(list[dict[str, SigmaRecord]]):
             "discarded_data": pd.DataFrame(),
             "selected_labels": pd.Series(dtype=bool),
             "discarded_labels": pd.Series(dtype=bool),
+            "prefilter_discards": 0,
             "accumulated_true_selectivity": None,
             "candidate_size": 0,
         }
@@ -457,9 +466,12 @@ class SigmaSatisfiedData(list[dict[str, SigmaRecord]]):
             ignore_index=True,
         )
 
-        selected_keys = _selected_quality_keys(ss_data, selected_cols)
-        ground_truth.update(selected_keys)
-        retrieved_data.update(selected_keys)
+        # A noSup prediction may have been selected despite a negative
+        # gold label. Score it as retrieved, not as a true positive.
+        selected = ss_data["selected_data"]
+        gold = ss_data["selected_labels"].to_numpy(dtype=bool)
+        ground_truth.update(_row_keys(selected.iloc[gold], selected_cols))
+        retrieved_data.update(_row_keys(selected, selected_cols))
         ground_truth.update(
             _discarded_ground_truth_keys(
                 ss_data=ss_data,
@@ -545,6 +557,7 @@ class SigmaSatisfiedData(list[dict[str, SigmaRecord]]):
             [record["discarded_labels"], discarded_labels], ignore_index=True
         )
 
+        record["prefilter_discards"] = len(record["discarded_data"])
         introduced_fn = sum(record["discarded_labels"])
         post_data_scale = len(record["ldb_data"].df)
         record["candidate_size"] = post_data_scale
@@ -658,19 +671,6 @@ class SigmaSatisfiedData(list[dict[str, SigmaRecord]]):
                 len(ground_truth_set),
                 labels.sum(),
             )
-
-
-def _selected_quality_keys(
-    ss_data: SigmaRecord, selected_cols: list[str]
-) -> set[tuple]:
-    """Return selected keys after validating selected labels."""
-    selected_df = ss_data["selected_data"]
-    selected_labels = ss_data["selected_labels"]
-    if sum(selected_labels) != len(selected_df):
-        raise ValueError(
-            "All selected data should be labeled as positive samples"
-        )
-    return _row_keys(selected_df, selected_cols)
 
 
 def _discarded_ground_truth_keys(

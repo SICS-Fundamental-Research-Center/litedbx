@@ -376,12 +376,17 @@ class FeaturePipeline:
             ).append(representative)
         fingerprint = self._dedup_pool_fingerprint(pool)
         cache_path = self.CKPT_path / "dedup_cache" / f"{fingerprint}.json"
-        # Read the fingerprint cache even when this pipeline disables
-        # caching (the certificate probe): the fingerprint pins pool +
-        # models + inference params, so a hit is always this pool's
-        # review — reusing it guarantees the probe applies the SAME
-        # merge map as the live run instead of re-rolling the review.
-        if cache_path.exists():
+        # The probe and live pipeline share decisions within this build,
+        # including cold runs where disk lookup would reuse another trial.
+        reviews = self.data_manager.dedup_reviews
+        # A training-only probe can run first. Its frame caches are off,
+        # but its pool review follows the parent build's cache policy.
+        persist = self.data_manager.persist_dedup_reviews
+        if persist is None:
+            persist = self.enable_cache
+        if fingerprint in reviews:
+            semantic_groups = reviews[fingerprint]
+        elif persist and cache_path.exists():
             with open(cache_path) as cache_file:
                 cached = json.load(cache_file)
             semantic_groups = cached["groups"]
@@ -427,10 +432,11 @@ class FeaturePipeline:
                         for group in response.groups
                         if set(group) <= known
                     )
-            if self.enable_cache:
+            if persist:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(cache_path, "w") as cache_file:
                     json.dump({"groups": semantic_groups}, cache_file)
+        reviews[fingerprint] = semantic_groups
         self.update_statistics("feature_space_dedup", usage_statistics)
 
         merge_map = dict(literal_merge_map)

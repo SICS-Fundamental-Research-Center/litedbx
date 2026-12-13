@@ -2,7 +2,9 @@
 """LiteDBX data lifecycle manager."""
 
 import copy
+import weakref
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 
@@ -40,8 +42,11 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
         # Global feature store keyed by the data directory (user order
         # 2026-12-03): store-first population, never materialize twice.
         self.feature_store = FeatureStore.for_data_dir(data_dir)
+        self.dedup_reviews: dict[str, list[list[str]]] = {}
+        self.persist_dedup_reviews: bool | None = None
 
         self.data_stream = DataStream()
+        self.stream_order: list[int] | None = None
         self.sigma_satisfied_data = SigmaSatisfiedData()
         self.coresets = CoresetStore()
 
@@ -71,18 +76,18 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
         self.annotation_ckpt_path.mkdir(parents=True, exist_ok=True)
 
     def __deepcopy__(self, memo):
-        """Deep-copy the manager while sharing the LLM client.
+        """Deep-copy mutable training state, sharing services within a build.
 
         ``llm_client`` is a shared service holding non-copyable members
         (the ``litellm`` module, an ``asyncio.Semaphore``, and
-        instructor-wrapped callables), so the copy reuses the same
-        instance; every other attribute is deep-copied independently.
+        instructor-wrapped callables). The probe must also see the exact
+        materialized values and review decisions of its parent build.
         """
         cls = self.__class__
         new = cls.__new__(cls)
         memo[id(self)] = new
         for key, value in self.__dict__.items():
-            if key == "llm_client":
+            if key in {"llm_client", "feature_store", "dedup_reviews"}:
                 setattr(new, key, value)
             else:
                 setattr(new, key, copy.deepcopy(value, memo))
@@ -92,12 +97,27 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
     # Public workflow API
     # ------------------------------------------------------------------
 
+    def begin_build(self, enable_cache: bool) -> None:
+        """Isolate cold builds while retaining branch and probe reuse."""
+        self.dedup_reviews = {}
+        self.persist_dedup_reviews = enable_cache
+        if enable_cache:
+            self.feature_store = FeatureStore.for_data_dir(self.data_dir)
+        else:
+            root = TemporaryDirectory(prefix="litedbx-features-")
+            self.feature_store = FeatureStore.for_data_dir(
+                self.data_dir, root=root.name
+            )
+            # Keep the directory alive until the last snapshot releases it.
+            weakref.finalize(self.feature_store, root.cleanup)
+
     def init_data_stream(self) -> None:
         """Build data stream partitions from the complete dataset."""
         self.data_stream.init(
             complete_dataset=self.complete_dataset,
             dynamic_steps=self.dynamic_steps,
             seed=self.STREAM_SEED,
+            order=self.stream_order,
         )
 
     def init_sigma_satisfied_data(self) -> None:
@@ -127,6 +147,7 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
         seed: int = 42,
         use_hitl: bool = True,
         enable_cache: bool = True,
+        retry_single_class: bool = True,
     ) -> dict[str, AnnotationSelection]:
         """Acquire labels."""
         return await self.coresets.acquire_annotation(
@@ -139,6 +160,7 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
             seed=seed,
             use_hitl=use_hitl,
             enable_cache=enable_cache,
+            retry_single_class=retry_single_class,
         )
 
     async def init_coreset(  # pylint: disable=too-many-arguments,too-many-positional-arguments

@@ -361,6 +361,7 @@ async def run_seqr(q: str, args, sem: SemCQ | None = None,
     state = {
         "q": q,
         "rules": best["rules"],
+        "category_maps": best["category_maps"],
         "features": best["features"],
         "time_s": elapsed,
         "durations": payload["phase_durations"],
@@ -392,7 +393,9 @@ async def load_or_run_first(q: str, args) -> dict:
     if sp.exists():
         with open(sp, encoding="utf-8") as f:
             state = json.load(f)
-        if not (sp.parent / "drift_view.csv").exists():
+        if "category_maps" not in state:
+            logger.info("Recompiling %s with frozen category codes.", q)
+        elif not (sp.parent / "drift_view.csv").exists():
             logger.warning("State for %s exists but view CSV is missing; "
                            "recompiling.", q)
         else:
@@ -405,9 +408,10 @@ async def load_or_run_first(q: str, args) -> dict:
 # ---------------------------------------------------------------------------
 # Bypass execution + evaluation (engine-mirrored, no SEQR)
 # ---------------------------------------------------------------------------
-def eval_rules(df: pd.DataFrame, rules: list, sem_q: SemCQ, q: str) -> dict:
+def eval_rules(df: pd.DataFrame, rules: list, sem_q: SemCQ, q: str,
+               maps=None) -> dict:
     """Bypass eval: pure rule matches vs the FULL ground truth."""
-    labels = apply_rules(rules, encode_features(df))
+    labels = apply_rules(rules, encode_features(df, maps))
     sel = sem_q.selected
     gt_df = pd.read_csv(data_dir_of(q) / "ground_truth" / f"{q}.csv")[sel]
     gt = {tuple(row) for row in gt_df.values.tolist()}
@@ -457,7 +461,8 @@ async def run_pair(group: str, pair: list[str], args, client) -> list[dict]:
             if journal:
                 row["rules"] = rules
             t0 = time.time()
-            m = eval_rules(view, rules, _branch(q), q)
+            maps = st0["category_maps"] if rules is prev_rules else None
+            m = eval_rules(view, rules, _branch(q), q, maps)
             # bypass eval is pure local compute (no LLM) but not free —
             # measure it instead of journaling the 0.0 init value
             row["time_s"] += time.time() - t0
@@ -481,8 +486,11 @@ async def run_pair(group: str, pair: list[str], args, client) -> list[dict]:
             sem.Sigma += [Predicate(c, op, t)
                           for c, t, op in prev_rules[0]]
             row["added_sigma"] = prev_rules[0]
+            codes = {c: st0["category_maps"][c] for c, _, _ in prev_rules[0]
+                     if c in st0["category_maps"]}
             s = await run_seqr(
-                q, args, sem=sem, materialize=False, reused_view=view)
+                q, args, sem=sem, materialize=False,
+                reused_view=encode_features(view, codes))
             row.update(action="sigma_seqr", f1=s["f1"],
                        precision=s["precision"], recall=s["recall"],
                        time_s=row["time_s"] + s["time_s"],

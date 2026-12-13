@@ -12,6 +12,7 @@ from sklearn.neighbors import NearestNeighbors
 
 from data_structure import LdbDataManager
 from workloads.utils import (
+    category_maps,
     class_balanced_sample_weights,
     encode_features,
     norm_features,
@@ -231,8 +232,9 @@ def est_conf(
 ) -> np.ndarray:
 
     # Preprocess
-    labeled_X_proc = encode_features(labeled_X)
-    unlabeled_X_proc = encode_features(unlabeled_X)
+    maps = category_maps(labeled_X)
+    labeled_X_proc = encode_features(labeled_X, maps)
+    unlabeled_X_proc = encode_features(unlabeled_X, maps)
 
     # If FK/ID removal leaves no usable features, sklearn confidence models
     # cannot be fit. Use the empirical selectivity as a neutral confidence so

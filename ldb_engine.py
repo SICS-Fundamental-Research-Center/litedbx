@@ -2,11 +2,9 @@
 """LiteDBX engine orchestration."""
 
 import logging
-from pathlib import Path
 from typing import Any
 
-import yaml
-
+from workloads.core.dynamic import initial_query_evidence, static_calibration
 from workloads.ldb_workload import LdbWorkload
 
 logger = logging.getLogger(__name__)
@@ -74,66 +72,76 @@ class LdbEngine:
     ) -> dict[str, Any]:
         """Run the workload and return all engine result payloads."""
         self._log_launch()
+        # An evolving workload needs a certificate for its initial snapshot,
+        # even if the caller did not request static calibration output.
+        certificate = certificate or len(self.dynamic_setting) > 1
+        if certificate and not (
+            self.workload.enable_hitl
+            and self.workload.enable_rewrite
+            and self.workload.enable_enrich
+        ):
+            raise ValueError(
+                "Certification needs supervision and rewriting with enrichment."
+            )
         (
             execution_trace,
             phase_durations,
             probe_snapshot,
             retrieved_results,
             retrieved_tables,
-        ) = await self.workload.run_partial_evaluation(debug=debug)
+        ) = await self.workload.run_partial_evaluation(
+            debug=debug, certificate=certificate
+        )
         self._log_phase_durations(phase_durations)
 
         error_certificates = {}
         error_bounds = {}
-        if certificate and retrieved_results:
-            error_certificates_path = (
-                Path(__file__).parent / ".data_ckpt" / "error_certificates.yaml"
-            )
-            error_certificates_log = self.load_error_certificates_log(
-                path=error_certificates_path
-            )
-            scenario = self.workload.scenario
-            first_fraction = self.dynamic_setting[0]
-            query_key = f"[{', '.join(self.workload.queries)}]@{first_fraction}"
-            error_certificates = error_certificates_log.get(scenario, {}).get(
-                query_key, {}
-            )
-            if not error_certificates:
-                error_certificates = (
-                    await self.workload.estimate_error_certificates(
-                        probe_snapshot=probe_snapshot,
-                        final_retrieved_data=retrieved_results,
-                        selection_ratio=0.7,
-                    )
+        if certificate and not retrieved_results:
+            raise ValueError("No query results to certify")
+        if certificate:
+            # A bound belongs to this exact fitted rule, split and scope.
+            # A scenario/query cache cannot establish that identity.
+            error_certificates = (
+                await self.workload.estimate_error_certificates(
+                    probe_snapshot=probe_snapshot,
+                    final_retrieved_data=retrieved_results,
+                    selection_ratio=0.7,
                 )
-                error_certificates_log.setdefault(scenario, {})[query_key] = (
-                    error_certificates
-                )
-                with error_certificates_path.open(
-                    "w", encoding="utf-8"
-                ) as cache_file:
-                    yaml.safe_dump(
-                        error_certificates_log, cache_file, sort_keys=False
-                    )
+            )
             logger.info(
                 "Estimated error certificates for queries: %s",
                 error_certificates,
             )
 
-        if certificate and error_certificates:
             for q_name, B in error_certificates.items():
                 error_bounds[q_name] = self.workload.compute_error_bound(
                     q_name=q_name,
                     stream_idx=0,
                     B=B,
                 )
-            avg_bound = sum(error_bounds.values()) / len(error_bounds)
+            best = execution_trace[len(execution_trace) - 1]
+            query_certificates = initial_query_evidence(
+                self.workload.data_manager,
+                self.workload.ucqs,
+                best["trans_eval"],
+                error_certificates,
+            )
+            static_calibration(
+                query_certificates,
+                self.workload,
+                probe_snapshot.calibration,
+                retrieved_tables,
+            )
+            logger.info("Static query certificates: %s", query_certificates)
+            avg_bound = sum(
+                info["psi"] for info in query_certificates.values()
+            ) / len(query_certificates)
             logger.info(
                 "Computed error bounds for queries: %s",
                 error_bounds,
             )
             logger.info(
-                "Average error bound across queries: %.4f", avg_bound
+                "Mean certified F1 bound across queries: %.4f", avg_bound
             )
 
         (
@@ -144,18 +152,53 @@ class LdbEngine:
         )
         self.workload.report_results(execution_trace, incremental_results)
 
-        # Unified answer layer (user order 2026-11-19): the engine owns
-        # assemble + evaluate. Tables come from partial eval, updated to
-        # the final accumulated retrieval state when inc eval ran
-        # (rerun=True leaves the partial tables -- inc returned no valid
-        # results); SemUCQ answers are assembled and scored once, at the
-        # end, over that final state.
+        # Score after all maintenance decisions. Never use future labels
+        # for a partial answer, or feed answer metrics back into refresh.
+        initial_tables = retrieved_tables
         retrieved_tables = self.workload.final_retrieved_tables(
             retrieved_tables=retrieved_tables,
             rerun=rerun,
             incremental_results=incremental_results,
         )
         ucq_results = self.workload.evaluate_ucqs(retrieved_tables)
+        if incremental_results:
+            initial = self.workload.evaluate_ucqs(initial_tables, step=0)
+            for name, item in initial.items():
+                incremental_results[0]["initial"][name]["answer_f1"] = item[
+                    "metrics"
+                ].get("f1")
+            for index, event in enumerate(incremental_results, start=1):
+                for phase, key in (
+                    ("post_refresh", "trans_eval"),
+                    ("pre_refresh", "pre_refresh_eval"),
+                ):
+                    if (
+                        phase == "pre_refresh"
+                        and not event["refreshed_queries"]
+                    ):
+                        continue  # Both keys refer to the same frozen metrics.
+                    answers = ucq_results
+                    if (
+                        index != len(incremental_results)
+                        or phase == "pre_refresh"
+                    ):
+                        tables = {
+                            b: result[key]["retrieved_frame"]
+                            for b, result in event["eval_results"].items()
+                        }
+                        answers = self.workload.evaluate_ucqs(
+                            tables, step=index
+                        )
+                    for name, item in answers.items():
+                        event[phase][name]["answer_f1"] = item["metrics"].get(
+                            "f1"
+                        )
+
+                logger.info(
+                    "Step %s refreshed %s, pre %s, post %s",
+                    index, event["refreshed_queries"],
+                    event["pre_refresh"], event["post_refresh"],
+                )
 
         # Report the basic info for the first step.
         for q_name in self.workload.queries:
@@ -189,22 +232,16 @@ class LdbEngine:
                 metrics.get("f1", metrics.get("quality")),
             )
 
-        return self.workload.build_result_payload(
+        payload = self.workload.build_result_payload(
             execution_trace=execution_trace,
             phase_durations=phase_durations,
             incremental_results=incremental_results,
             retrieved_tables=retrieved_tables,
             ucq_results=ucq_results,
         )
-
-    def load_error_certificates_log(
-        self, path: Path
-    ) -> dict[str, dict[str, dict[str, float]]]:
-        """Load error certificates from the cache if available."""
-
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        if path.exists():
-            with path.open(encoding="utf-8") as cache_file:
-                return yaml.safe_load(cache_file) or {}
-        return {}
+        if certificate:
+            payload["query_certificates"] = query_certificates
+            payload["error_certificates"] = error_certificates
+            payload["error_bounds"] = error_bounds
+            payload["certificate_details"] = self.workload.certificate_details
+        return payload

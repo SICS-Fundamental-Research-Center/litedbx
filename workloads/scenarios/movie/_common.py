@@ -21,11 +21,13 @@ MOVIE_N = 120
 
 
 def self_ucq(name: str, cq: SemCQ, gt: Path) -> SemUCQ:
-    """Uniform UCQ form of a plain filter query: the branch runs under
-    its own engine name and the answer is the retrieved rowset itself."""
+    """Q1/Q2 request five reviews. Keep the full branch for aggregations."""
+    limit = 5 if name in ("Q1", "Q2") else None
     return SemUCQ(
         queries={name: cq},
         gt_path=gt,
-        assembler=single(name),
-        evaluator=lambda a, p: eval_filter(a, p, cq.selected[0]),
+        assembler=(
+            single(name) if limit is None else lambda t: t[name].head(limit)
+        ),
+        evaluator=lambda a, p: eval_filter(a, p, cq.selected[0], limit=limit),
     )

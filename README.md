@@ -130,12 +130,34 @@ b_fs: 10             # feature space generation budget
 k_neighbors: 5       # neighbors for coreset expansion
 loo_step: 1          # leave-one-out validation step
 delta: 0.2           # bounds hold with probability ≥ 1 − delta
-dynamic_setting: [1.0]  # dynamic update plan (growth fractions)
+dynamic_setting: [1.0]  # cumulative fractions, e.g. [0.6, 0.8, 1.0]
+eta: 0.6                # override for the intended reuse tolerance
 ```
 
 Feature toggles (all `True` by default): `enable_hitl`, `enable_conf_struct`, `enable_conf_pred`, `enable_enrich`, `enable_rewrite`, `enable_subj`, `enable_obj`, `enable_coreset_expansion`.
 
 Experiments override these per task via `config_override` in the experiment config — never by editing the global file.
+
+For paired human/noSup builds, set `LDB_MATCHED_LABELS=1` on **both**
+arms with identical seeds, candidates and proxy labels. This disables
+class-dependent retries. With `enable_hitl: false` it also enables **paid
+online labeling** only for sampled tuples, separately for each semantic
+predicate. Without this opt-in, noSup uses local proxies as before.
+
+For retrieval updates set task-level `config_override` to
+`{dynamic_setting: [[0.6, 0.8, 1.0]], eta: [0.6]}` (one trajectory).
+A multi-step run automatically certifies the initial build. Set
+`LDB_FORCE_REUSE=1` for a separate frozen trajectory, e.g. with
+`[[0.6, 0.7, 0.8, 0.9, 1.0]]`. Run each independent jump as its own pair.
+Inspect `LdbEngine.execute()` results: `query_certificates` has static
+F1 slack, `incremental_results` has pre/post error slack, answer F1 and
+refresh decisions. Multi-branch updates transfer branch error counts
+conservatively, so the bound can exceed the static composed bound.
+Default splitting still shuffles rows. For stratified Wildlife batches
+or paired traces, set `workload.data_manager.stream_order` before execution
+to the external script's full permutation of zero-based source row positions.
+Without independent held-out evidence, arrivals use `u=1`.
+
 
 ### Defining a Workload
 
@@ -232,4 +254,4 @@ paper's old per-dataset renumbering is retired.
 1. **Aggregation queries are in scope** since the domain expansion: scalar/group aggregates are
    evaluated by relative error and reported as `quality = 1/(1+rel_err) ∈ [0,1]` (non-F1); rowset
    filters use F1, argmax queries binary correctness.
-2. **LIMIT clauses** are removed before execution (LIMIT optimization not supported).
+2. **LIMIT clauses** apply to assembled answers for Movie Q1/Q2 and Medical Q3/Q8 (native IDs). Filter certificates and downstream aggregates still use the full branch.
