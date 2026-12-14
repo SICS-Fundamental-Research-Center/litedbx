@@ -71,11 +71,11 @@ class LdbWorkload:
 
     # What a branch deploys when rule distillation returns an empty UCQ
     # although its annotated coreset holds positives (user order
-    # 2026-12-10): "" keeps the empty rule (``WHERE FALSE``) as in every
-    # recorded result; "forest_rules" exports the training forest itself
-    # as the UCQ (each positive leaf of each tree is one conjunction).
-    # Read when a QueryExecution is built.
-    empty_rule_fallback: str = ""
+    # 2026-12-10; made default 2026-12-14): "forest_rules" (default)
+    # exports the training forest itself as the UCQ (each positive leaf
+    # of each tree is one conjunction); "" keeps the empty rule
+    # (``WHERE FALSE``). Read when a QueryExecution is built.
+    empty_rule_fallback: str = "forest_rules"
 
     def __init__(
         self,
@@ -239,7 +239,10 @@ class LdbWorkload:
         phase_start = time()
         step_start = phase_start
         await self._feature_pipeline.construct_feature_space()
-        annotation_start = time()
+        attr_gen_end = time()
+        durations["coreset_attr_gen"] = attr_gen_end - step_start
+        phase_bounds["coreset_attr_gen"] = (step_start, attr_gen_end)
+        annotation_start = attr_gen_end
         annotation_selections = await self.data_manager.acquire_annotation(
             b_lab=self.b_lab,
             seed=self.random_seed,
@@ -248,6 +251,7 @@ class LdbWorkload:
         )
         annotation_end = time()
         durations["coreset_annotation"] = annotation_end - annotation_start
+        phase_bounds["coreset_annotation"] = (annotation_start, annotation_end)
         # Snapshot the pre-coreset probe state for certificate estimation.
         # The snapshot owns a deep copy of the data manager plus fresh
         # components bound to that copy, so certificate estimation runs in
@@ -266,12 +270,15 @@ class LdbWorkload:
             coreset_maintainer=probe_coreset_maintainer,
             query_execution=probe_query_execution,
         )
+        init_coreset_start = time()
         await self.data_manager.init_coreset(
             annotation_selections=annotation_selections,
             use_hitl=self.enable_hitl,
             enable_cache=self.enable_cache,
         )
         step_end = time()
+        durations["coreset_init_coreset"] = step_end - init_coreset_start
+        phase_bounds["coreset_init_coreset"] = (init_coreset_start, step_end)
         durations["coreset_feature_space"] = step_end - step_start
         phase_bounds["coreset_feature_space"] = (step_start, step_end)
 
@@ -297,6 +304,7 @@ class LdbWorkload:
         await self._feature_pipeline.rank_and_trim_feature_space()
         step_end = time()
         durations["query_trim"] = step_end - step_start
+        phase_bounds["query_trim"] = (step_start, step_end)
 
         step_start = step_end
         if self.enable_coreset_expansion:
