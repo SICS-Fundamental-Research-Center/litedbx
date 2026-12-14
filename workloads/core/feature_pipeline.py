@@ -730,6 +730,20 @@ class FeaturePipeline:
                 self.data_manager.per_query_trimmed_names or {}
             ).items()
         }
+        if not self.data_manager.trimmed_feature_names:
+            # Single-branch one-class coreset edge case: all features score 0,
+            # so the floor-fallback semantic label in per_query_trimmed_names
+            # may sit outside the arbitrary top-b_se pool prefix. Promote the
+            # materialized floor features so downstream rewrite does not crash.
+            self.data_manager.trimmed_feature_names = list(
+                dict.fromkeys(
+                    feat
+                    for window in (
+                        self.data_manager.per_query_trimmed_names or {}
+                    ).values()
+                    for feat in window
+                )
+            )
 
     async def _initialize_feature_space(
         self,
