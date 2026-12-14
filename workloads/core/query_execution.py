@@ -57,7 +57,7 @@ class QueryExecution:
         enable_subj: bool = True,
         enable_obj: bool = True,
         enable_cache: bool = True,
-        empty_rule_fallback: str = "",
+        empty_rule_fallback: str = "forest_rules",
     ) -> None:
         self._coreset_maintainer = coreset_maintainer
         self.data_manager = data_manager
@@ -721,8 +721,8 @@ class QueryExecution:
         positives (and it has at least one active feature) exports the
         training forest itself as its UCQ; when its trees hold no positive
         leaf, the same forest refitted with single-row leaves is exported
-        instead. Off by default: every recorded result reproduces as
-        published.
+        instead. Enabled by default (pass ``empty_rule_fallback=""`` to
+        keep empty distilled rules as ``WHERE FALSE``).
         """
         return (
             self.empty_rule_fallback == "forest_rules"
