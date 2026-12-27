@@ -7,6 +7,15 @@ from dataclasses import dataclass
 
 from data_structure import PopulationSpec
 
+# User order 2026-12-27: a branch's relevance window into the pooled ranking is capped at its
+# per-query budget.  The rewrite trains one forest per prefix of the window, so every window
+# attribute is materialised on the branch's Sigma frame; but the deployed candidate must have
+# its active features inside the first ``per_query_budget`` window entries (caliber-A feasible
+# set, query_execution._caliber_a_indices), so prefixes beyond that cap can never be deployed
+# and their materialisation / training is pure waste (Movie 12-27: Q1's 1,865-row frame paid for
+# 9 attributes where 5 are deployable).  Set to False to restore the full positivity window.
+POOL_WINDOW_CAP_TO_BUDGET = True
+
 from .semantic_features import (
     BudgetFeatureKey,
     SemanticFeatureKey,
@@ -104,6 +113,9 @@ def select_feature_groups_global_pooled(
                 if key[0] == "semantic"
                 and any(spec in features_by_query[q_name] for spec in specs)
             ]
+        if POOL_WINDOW_CAP_TO_BUDGET and len(window_keys) > per_query_budget:
+            # prefixes beyond the per-query budget are never deployable (see module note)
+            window_keys = window_keys[:per_query_budget]
         windows_by_query[q_name] = _feature_names(window_keys, specs_by_key)
         window_key_set = set(window_keys)
         selected_features[q_name] = [

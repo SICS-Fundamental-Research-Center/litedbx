@@ -193,6 +193,15 @@ class FeaturePipeline:
                 with open(ckpt_context_path, "w") as context_file:
                     json.dump({"key": context_key}, context_file, indent=2)
 
+        self.spec_unify_report = self.unify_feature_specs_across_branches()
+        if self.spec_unify_report["unified"]:
+            logger.info(
+                "Cross-branch spec unification: %d duplicate proposals adopt the "
+                "first branch's prompt (%d target columns).",
+                self.spec_unify_report["unified"],
+                len(self.spec_unify_report["columns"]),
+            )
+
         if self.enable_cache:
             for q_name in self.queries:
                 ckpt_path = self.CKPT_path / q_name / "feature_space.json"
@@ -208,6 +217,40 @@ class FeaturePipeline:
                     "for query %s.",
                     q_name,
                 )
+
+    def unify_feature_specs_across_branches(self) -> dict:
+        """One prompt per target column across the branches of a joint build.
+
+        Each branch words its proposals independently, so the same attribute
+        proposed by two branches carries two prompts = two store fingerprints,
+        and the candidate-stage materialisation (which runs before the
+        cross-branch dedup) pays for it once per branch.  Adopting the first
+        branch's prompt for every later branch lets the feature store serve
+        the duplicates (user order 2026-12-27: cross-query duplicates must be
+        reused inside the build).  source_col stays each branch's own; predicate
+        labels (hash names) are left alone.
+        """
+        if len(self.queries) <= 1:
+            return {"unified": 0, "columns": []}
+        enriched = self.data_manager.enriched_features
+        canonical: dict[tuple, PopulationSpec] = {}
+        unified = 0
+        for q_name in self.queries:
+            kept: list[PopulationSpec] = []
+            for spec in enriched[q_name]:
+                if self._is_predicate_label(spec.target_col):
+                    kept.append(spec)
+                    continue
+                key = (spec.target_col, spec.source_modality, spec.feature_type)
+                first = canonical.get(key)
+                if first is None:
+                    canonical[key] = spec
+                    kept.append(spec)
+                    continue
+                unified += 1
+                kept.append(spec if spec.prompt == first.prompt else spec.model_copy(update={"prompt": first.prompt}))
+            enriched[q_name] = kept
+        return {"unified": unified, "columns": sorted({k[0] for k in canonical})}
 
     async def sync_coreset_features(self, tag: str = "") -> None:
         """Materialize candidate features only on released annotations."""
