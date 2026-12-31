@@ -16,26 +16,41 @@ class DataStream(list[LdbData]):
     """
 
     def init(
-        self, complete_dataset: LdbData, dynamic_steps: list[float], seed: int
+        self,
+        complete_dataset: LdbData,
+        dynamic_steps: list[float],
+        seed: int,
+        order: list[int] | None = None,
     ) -> None:
         """Initialize stream partitions from a complete dataset."""
         if len(self) > 0:
             raise RuntimeError("Data stream has already been initialized.")
 
         logger.info("Start data stream construction.")
-        partitions = self._build(complete_dataset, dynamic_steps, seed)
+        partitions = self._build(complete_dataset, dynamic_steps, seed, order)
         self.extend(partitions)
         logger.info("Data stream construction completed.")
 
     @staticmethod
     def _build(
-        complete_dataset: LdbData, dynamic_steps: list[float], seed: int
+        complete_dataset: LdbData,
+        dynamic_steps: list[float],
+        seed: int,
+        order: list[int] | None = None,
     ) -> list[LdbData]:
         """Build data stream partitions without mutating this container."""
         total_rows = len(complete_dataset.df)
         indices = list(range(total_rows))
-        rng = random.Random(seed)
-        rng.shuffle(indices)
+        if order is None:
+            random.Random(seed).shuffle(indices)
+        else:
+            # External experiment scripts can supply a stratified or paired
+            # row order. Never reshuffle it across thresholds or checkpoints.
+            if sorted(order) != indices or any(
+                type(i) is not int for i in order
+            ):
+                raise ValueError("Expected a permutation of all row positions")
+            indices = order
 
         steps = [0] + dynamic_steps
         data_ladder = [int(total_rows * step) for step in steps]

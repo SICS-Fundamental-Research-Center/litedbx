@@ -68,7 +68,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--certificate",
         action="store_true",
-        help="Compute error certificates after running the workload.",
+        help=(
+            "Compute error certificates after running the workload (a "
+            "certified static build trains on 70% of b_lab and verifies on "
+            "the rest; run without it for the plain static F1). Evolving "
+            "workloads are always certified."
+        ),
     )
     parser.add_argument(
         "--ls-configs",

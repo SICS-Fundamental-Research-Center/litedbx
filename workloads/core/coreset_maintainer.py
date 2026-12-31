@@ -12,6 +12,7 @@ from sklearn.neighbors import NearestNeighbors
 
 from data_structure import LdbDataManager
 from workloads.utils import (
+    category_maps,
     class_balanced_sample_weights,
     encode_features,
     norm_features,
@@ -106,6 +107,7 @@ class CoresetMaintainer:
             ub=coreset["ub"],
             enable_conf_pred=self.enable_conf_pred,
             enable_conf_struct=self.enable_conf_struct,
+            shared_encoding=self._shared_encoding(),
         )
         coreset["lb"] = new_lb
         coreset["ub"] = new_ub
@@ -139,6 +141,11 @@ class CoresetMaintainer:
             len(coreset["ldb_data"].df),
         )
 
+    def _shared_encoding(self) -> bool:
+        """An evolving workload scores unlabeled rows with the labeled
+        rows' category codes; a static workload keeps per-frame codes."""
+        return len(self.config.get("dynamic_setting", [])) > 1
+
 
 def select_coreset(
     labeled_X: pd.DataFrame,
@@ -152,6 +159,7 @@ def select_coreset(
     enable_conf_struct: bool = True,
     selectivity: float | None = None,
     sample_weight: np.ndarray | None = None,
+    shared_encoding: bool = False,
 ) -> tuple[np.ndarray, pd.Series, float, float]:
 
     # Compute the confidence scores for all unlabeled samples.
@@ -168,6 +176,7 @@ def select_coreset(
         sample_weight=sample_weight,
         enable_conf_pred=enable_conf_pred,
         enable_conf_struct=enable_conf_struct,
+        shared_encoding=shared_encoding,
     )
     new_lb = confs.min()
     new_ub = confs.max()
@@ -228,11 +237,13 @@ def est_conf(
     sample_weight: np.ndarray | None = None,
     enable_conf_pred: bool = True,
     enable_conf_struct: bool = True,
+    shared_encoding: bool = False,
 ) -> np.ndarray:
 
     # Preprocess
-    labeled_X_proc = encode_features(labeled_X)
-    unlabeled_X_proc = encode_features(unlabeled_X)
+    maps = category_maps(labeled_X) if shared_encoding else None
+    labeled_X_proc = encode_features(labeled_X, maps)
+    unlabeled_X_proc = encode_features(unlabeled_X, maps)
 
     # If FK/ID removal leaves no usable features, sklearn confidence models
     # cannot be fit. Use the empirical selectivity as a neutral confidence so

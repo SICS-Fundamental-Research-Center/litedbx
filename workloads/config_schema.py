@@ -31,11 +31,30 @@ def validate_workload_config(config: Mapping[str, Any]) -> None:
     """Reject incomplete, unknown, or query-specific workload settings."""
     keys = set(config)
     missing = UNIVERSAL_CONFIG_KEYS - keys
-    unknown = keys - UNIVERSAL_CONFIG_KEYS
+    # Optional keys: eta (certificate tolerance); b_lab_refresh,
+    # refresh_labels and refresh_champion_gate (dynamic refresh).
+    unknown = (
+        keys
+        - UNIVERSAL_CONFIG_KEYS
+        - {"eta", "b_lab_refresh", "refresh_labels", "refresh_champion_gate"}
+    )
     if missing:
         raise ValueError(f"Missing workload config keys: {sorted(missing)}")
     if unknown:
         raise ValueError(f"Unknown workload config keys: {sorted(unknown)}")
+    if "b_lab_refresh" in config:
+        _require_int(config, "b_lab_refresh", minimum=0)
+    if "refresh_labels" in config and config["refresh_labels"] not in (
+        "draw",
+        "reuse",
+    ):
+        raise ValueError(
+            "Workload config 'refresh_labels' must be 'draw' or 'reuse'."
+        )
+    if "refresh_champion_gate" in config and not isinstance(
+        config["refresh_champion_gate"], bool
+    ):
+        raise ValueError("Workload config 'refresh_champion_gate' must be boolean.")
 
     nested = [
         key for key, value in config.items() if isinstance(value, Mapping)
@@ -70,6 +89,14 @@ def validate_workload_config(config: Mapping[str, Any]) -> None:
         or not 0 < float(delta) < 1
     ):
         raise ValueError("Workload config 'delta' must be between 0 and 1.")
+    if "eta" in config:
+        eta = config["eta"]
+        if (
+            isinstance(eta, bool)
+            or not isinstance(eta, Real)
+            or not 0 <= eta <= 1
+        ):
+            raise ValueError("Workload config 'eta' must be in [0, 1].")
     dynamic_setting = config["dynamic_setting"]
     if not isinstance(dynamic_setting, list) or not dynamic_setting:
         raise ValueError(

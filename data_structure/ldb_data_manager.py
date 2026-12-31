@@ -42,6 +42,9 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
         self.feature_store = FeatureStore.for_data_dir(data_dir)
 
         self.data_stream = DataStream()
+        # Optional external row order for the stream split (a permutation
+        # of all row positions); None keeps the seeded shuffle.
+        self.stream_order: list[int] | None = None
         self.sigma_satisfied_data = SigmaSatisfiedData()
         self.coresets = CoresetStore()
 
@@ -77,12 +80,14 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
         (the ``litellm`` module, an ``asyncio.Semaphore``, and
         instructor-wrapped callables), so the copy reuses the same
         instance; every other attribute is deep-copied independently.
+        ``feature_store`` is shared as well, so the certificate probe
+        sees the exact materialized values of its parent build.
         """
         cls = self.__class__
         new = cls.__new__(cls)
         memo[id(self)] = new
         for key, value in self.__dict__.items():
-            if key == "llm_client":
+            if key in {"llm_client", "feature_store"}:
                 setattr(new, key, value)
             else:
                 setattr(new, key, copy.deepcopy(value, memo))
@@ -98,6 +103,7 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
             complete_dataset=self.complete_dataset,
             dynamic_steps=self.dynamic_steps,
             seed=self.STREAM_SEED,
+            order=self.stream_order,
         )
 
     def init_sigma_satisfied_data(self) -> None:
@@ -127,6 +133,7 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
         seed: int = 42,
         use_hitl: bool = True,
         enable_cache: bool = True,
+        retry_single_class: bool = True,
     ) -> dict[str, AnnotationSelection]:
         """Acquire labels."""
         return await self.coresets.acquire_annotation(
@@ -139,6 +146,7 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
             seed=seed,
             use_hitl=use_hitl,
             enable_cache=enable_cache,
+            retry_single_class=retry_single_class,
         )
 
     async def init_coreset(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -177,6 +185,9 @@ class LdbDataManager:  # pylint: disable=too-many-instance-attributes
             enable_cache=enable_cache,
             is_remote=is_remote,
             feature_store=self.feature_store,
+            # Only an evolving workload drops stale columns on a cache hit;
+            # a static build keeps its recorded warm-path behaviour.
+            drop_obsolete=len(self.dynamic_steps) > 1,
         )
 
     async def sync_sigma_satisfied_data_features(

@@ -70,6 +70,7 @@ class CoresetStore(dict[str, CoresetRecord]):
         seed: int = 42,
         use_hitl: bool = True,
         enable_cache: bool = True,
+        retry_single_class: bool = True,
     ) -> dict[str, AnnotationSelection]:
         """Acquire query annotations and initialize each query coreset."""
         selection_dict = {}
@@ -86,6 +87,7 @@ class CoresetStore(dict[str, CoresetRecord]):
                 seed=seed,
                 use_hitl=use_hitl,
                 enable_cache=enable_cache,
+                retry_single_class=retry_single_class,
             )
         return selection_dict
 
@@ -129,6 +131,7 @@ class CoresetStore(dict[str, CoresetRecord]):
         seed: int = 42,
         use_hitl: bool = True,
         enable_cache: bool = True,
+        retry_single_class: bool = True,
     ) -> AnnotationSelection:
         """Acquire labels for one query."""
         record = sigma_satisfied_data[stream_idx][q_name]
@@ -138,19 +141,6 @@ class CoresetStore(dict[str, CoresetRecord]):
             raise ValueError(
                 f"Labels for query '{q_name}' in stream-{stream_idx} "
                 "have not been initialized."
-            )
-
-        if use_hitl:
-            acquired_labels = labels
-        else:
-            acquired_labels = await acquire_pseudo_labels_by_llm(
-                sigma_satisfied_data=sigma_satisfied_data,
-                queries=queries,
-                llm_client=llm_client,
-                ckpt_root=pseudo_ckpt_root or ckpt_root,
-                q_name=q_name,
-                stream_idx=stream_idx,
-                enable_cache=enable_cache,
             )
 
         labeling_budget = _clamp_labeling_budget(
@@ -173,20 +163,17 @@ class CoresetStore(dict[str, CoresetRecord]):
             has_semantic_proxy=has_semantic_proxy,
         )
         pseudo_labels = None
-        if annotation_strategy != "random":
-            pseudo_labels = (
-                acquired_labels
-                if not use_hitl
-                else await acquire_pseudo_labels_by_llm(
-                    sigma_satisfied_data=sigma_satisfied_data,
-                    queries=queries,
-                    llm_client=llm_client,
-                    ckpt_root=pseudo_ckpt_root or ckpt_root,
-                    q_name=q_name,
-                    stream_idx=stream_idx,
-                    enable_cache=enable_cache,
-                )
+        if annotation_strategy != "random" or not use_hitl:
+            pseudo_labels = await acquire_pseudo_labels_by_llm(
+                sigma_satisfied_data=sigma_satisfied_data,
+                queries=queries,
+                llm_client=llm_client,
+                ckpt_root=pseudo_ckpt_root or ckpt_root,
+                q_name=q_name,
+                stream_idx=stream_idx,
+                enable_cache=enable_cache,
             )
+        acquired_labels = labels if use_hitl else pseudo_labels
         annotation_selection = _select_annotation_sample(
             data=data,
             pseudo_labels=pseudo_labels,
@@ -197,7 +184,9 @@ class CoresetStore(dict[str, CoresetRecord]):
         )
         retry_seed = 0
         while (
-            labels.loc[annotation_selection.indices].nunique() < 2
+            retry_single_class
+            and (use_hitl or queries[q_name].Ps)
+            and acquired_labels.loc[annotation_selection.indices].nunique() < 2
             and retry_seed <= 42
         ):
             logger.warning(
@@ -280,6 +269,7 @@ class CoresetStore(dict[str, CoresetRecord]):
             stream_idx=stream_idx,
             data=data,
             labels=labels,
+            acquired_labels=acquired_labels,
             labeled_indices=labeled_indices,
             remaining_indices=remaining_indices,
         )
@@ -314,6 +304,7 @@ class CoresetStore(dict[str, CoresetRecord]):
         enable_cache: bool = True,
         is_remote: bool = False,
         feature_store: "FeatureStore | None" = None,
+        drop_obsolete: bool = False,
     ) -> dict:
         """Synchronize enriched features for one query coreset."""
         ckpt_path = ckpt_root / q_name / f"coreset_{tag}.csv"
@@ -346,6 +337,20 @@ class CoresetStore(dict[str, CoresetRecord]):
             cache_schema = set(cached_df.columns)
             cache_compatible = ldb_data.reuse_cached_features(cached_df)
             if cache_compatible and cache_schema == expected_columns:
+                if drop_obsolete:
+                    # A cached hit only adds columns. Drop external features
+                    # left by an earlier wider materialization so the warm
+                    # path matches sync_with_enriched_features (the cold
+                    # path); otherwise the refresh scope concatenates frames
+                    # with different schemas and its forest receives ''
+                    # cells.
+                    obsolete = [
+                        column
+                        for column in ldb_data.df.columns
+                        if column not in expected_columns
+                    ]
+                    if obsolete:
+                        ldb_data.df.drop(columns=obsolete, inplace=True)
                 return llm_client.get_usage_statistics()
             if cache_compatible:
                 logger.info(
@@ -459,6 +464,9 @@ async def acquire_pseudo_labels_by_llm(  # pylint: disable=too-many-arguments,to
     """Acquire pseudo-labels for one query using the configured LLM."""
     data = sigma_satisfied_data[stream_idx][q_name]["ldb_data"]
     semcq = queries[q_name]
+    if not semcq.Ps:
+        # Pure structural branches already satisfy Sigma.
+        return pd.Series(True, index=data.df.index)
     cache_key = _pseudo_label_cache_key(data.df, semcq, llm_client)
     ckpt_path = (
         ckpt_root / q_name / f"pseudo_labels_{stream_idx}_{cache_key}.csv"
@@ -480,9 +488,6 @@ async def acquire_pseudo_labels_by_llm(  # pylint: disable=too-many-arguments,to
         )
         spec_labels.append(spec_label)
 
-    if not spec_labels:
-        raise ValueError("Empty SemPredicates")
-
     result = spec_labels[0]
     for label in spec_labels[1:]:
         result = result & label
@@ -502,6 +507,7 @@ def update_sigma_after_labeling(  # pylint: disable=too-many-arguments,too-many-
     labels: pd.Series,
     labeled_indices: pd.Index,
     remaining_indices: pd.Index,
+    acquired_labels: pd.Series | None = None,
 ) -> None:
     """Remove labeled data from Sigma data and update audit buckets."""
     record = sigma_satisfied_data[stream_idx][q_name]
@@ -512,8 +518,15 @@ def update_sigma_after_labeling(  # pylint: disable=too-many-arguments,too-many-
         labels.loc[remaining_indices].reset_index(drop=True).copy()
     )
 
-    pos_labeled_indices = labeled_indices[labels.loc[labeled_indices]]
-    neg_labeled_indices = labeled_indices[~labels.loc[labeled_indices]]
+    # Only acquired labels decide which annotations bypass retrieval.
+    # Gold labels stay in both audit buckets so noSup errors are scored.
+    if acquired_labels is None:
+        acquired_labels = labels
+    positive = _coerce_bool_labels(
+        acquired_labels.loc[labeled_indices], "acquired labels"
+    )
+    pos_labeled_indices = labeled_indices[positive]
+    neg_labeled_indices = labeled_indices[~positive]
     record["selected_data"] = pd.concat(
         [
             record["selected_data"],

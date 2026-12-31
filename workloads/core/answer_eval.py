@@ -30,15 +30,22 @@ INF = float("inf")
 
 def eval_rowset(
     retrieved: set[tuple] | list[tuple],
-    gt_path: Path,
+    gt_path: Path | pd.DataFrame,
     selected_col: str,
 ) -> dict[str, Any]:
     """Row-set F1 of a retrieved set against a single-column engine GT
     file. Bit-exact replica of the engine's _quality_metrics math (the
     night driver's parity check against engine trans_eval). NaN rows
     stay elements instead of SemBench's dropna -- disclosed divergence,
-    unreachable while SELECT columns are NOT-NULL id columns."""
-    gt = {tuple(row) for row in pd.read_csv(gt_path)[[selected_col]].values}
+    unreachable while SELECT columns are NOT-NULL id columns.
+
+    A DataFrame gold supplies the positively labelled rows of a data
+    prefix (dynamic runs); a Path is the official GT file. No LIMIT
+    caliber: the answer set is scored against the whole gold set."""
+    source = (
+        gt_path if isinstance(gt_path, pd.DataFrame) else pd.read_csv(gt_path)
+    )
+    gt = {tuple(row) for row in source[[selected_col]].values}
     retrieved = {tuple(t) for t in retrieved}
     tp = len(gt.intersection(retrieved))
     fp = len(retrieved - gt)
@@ -68,7 +75,9 @@ def eval_rowset(
 
 
 def eval_filter(
-    answer: pd.DataFrame, gt_path: Path, selected_col: str
+    answer: pd.DataFrame,
+    gt_path: Path | pd.DataFrame,
+    selected_col: str,
 ) -> dict[str, Any]:
     """F1 of an assembled answer table (engine GT file format)."""
     retrieved = {tuple(row) for row in answer[[selected_col]].values}
@@ -76,7 +85,7 @@ def eval_filter(
 
 
 def eval_argmax_choice(
-    answer: pd.DataFrame, gt_path: Path, cols: list[str]
+    answer: pd.DataFrame, gt_path: Path | pd.DataFrame, cols: list[str]
 ) -> dict[str, Any]:
     """SemBench "most/least" caliber: an exactly-one-row answer is fully
     correct iff its value tuple is one of the GT's tied extremes.
@@ -90,9 +99,15 @@ def eval_argmax_choice(
     convention); SemBench leaves f1 at the dataclass default --
     unreachable while GT files carry at least one extreme.
     """
+    if isinstance(gt_path, pd.DataFrame):
+        # A prefix supplies the matching media, not the final census winners.
+        counts = gt_path.groupby(cols).size()
+        winners = counts[counts == counts.max()].reset_index()
+    else:
+        winners = pd.read_csv(gt_path, dtype=str)
     gt = {
         tuple(str(v) for v in row)
-        for row in pd.read_csv(gt_path, dtype=str)[cols]
+        for row in winners[cols]
         .dropna()
         .itertuples(index=False, name=None)
     }
