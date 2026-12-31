@@ -128,6 +128,27 @@ uv run main.py --config <cfg> --cold --certificate # no cache reads/writes + err
 
 Configs live under `exp/` as `<group>/<file>.yaml` task lists: each task names models, a `config_override` block (task-level knobs; the global `workloads/config.yaml` is shared live state), and workload/query objects — see `exp/configs/default.yaml`. Experiment directories under `exp/` are self-documenting: each carries its spec (`*_experiment.md`) and a script-generated `_summary.md`.
 
+### Benchmarking Static and Dynamic Queries
+
+`static_query.sh` and `dynamic_query.sh` run LiteDBX query by query and print the F1 of every query. They are the quickest way to check an installation and to try the two settings of the paper on your own machine:
+
+```bash
+./static_query.sh --lite    # full data, one build per query
+./dynamic_query.sh --lite   # build on 60% of the data, then update to 80% and to 100%: reuse or refresh
+```
+
+Start with `--lite`. It runs the nine text-only queries (Movie Q1/Q2, E-Comm. Q1, MMQA Q1-Q5, Medical Q1) and needs the text model only. `--full` runs all 32 retrieval queries and additionally needs the vision and the audio model. The first run of a query is a cold build (the LLM proposes the attributes and extracts the features); a repeated run reuses the checkpoints under `.data_ckpt/query_bench_*` and every `feature_store*` directory, so no feature is extracted twice. Pass `--cold` for a fresh build.
+
+**Choosing the queries.** `query_bench/bench.py --list-queries` prints the datasets, their queries and the modality each one needs. Restrict a run to some datasets or queries with `--datasets` and `--queries`:
+
+```bash
+./static_query.sh --full --datasets movie,mmqa
+./dynamic_query.sh --full --queries movie:Q1,medical:Q6,cars:Q3
+./static_query.sh --lite --gpus 2,3 --tag _rerun
+```
+
+`--queries` takes `dataset:query` pairs with the names from `--list-queries`. `--gpus` selects the GPU pool for the local models. `--tag` keeps this run's checkpoints apart from earlier ones, which gives a second, independent build of the same queries. Every run writes a CSV and the engine log to `exp/results/query_bench/`. If the two reference files `e1a_static_f1.csv` and `e7a_dynamic_f1.csv` are in `query_bench/references/`, the output also lists the published F1 and the difference; otherwise only the measured F1 is shown. `query_bench/bench.py --help` lists the remaining options.
+
 ### Python API
 
 ```python
@@ -165,6 +186,8 @@ dynamic_setting: [1.0]  # dynamic update plan (growth fractions)
 
 Feature toggles (all `True` by default): `enable_hitl`, `enable_conf_struct`, `enable_conf_pred`, `enable_enrich`, `enable_rewrite`, `enable_subj`, `enable_obj`, `enable_coreset_expansion`.
 
+An evolving workload (`dynamic_setting` with several fractions) is always certified on its first partition. Its later steps accept optional keys: `eta` (a rewrite is refreshed when its certified error bound grows by more than this; default 0.6), `refresh_labels` (`draw` or `reuse`: whether a refresh may acquire new labels; default `draw`), `b_lab_refresh` (label budget of a refresh; default `b_lab`) and `refresh_champion_gate` (publish a refreshed rewrite only when it beats the incumbent on the labelled rows; default off).
+
 Experiments override these per task via `config_override` in the experiment config — never by editing the global file.
 
 ### Defining a Workload
@@ -196,6 +219,8 @@ litedbx/
 ├── ldb_engine.py               # engine orchestration
 ├── query_drift.py              # reuse-aware execution of drifted query sequences
 ├── servem.sh                   # vLLM model serving
+├── static_query.sh, dynamic_query.sh   # per-query benchmarks (see Benchmarking)
+├── query_bench/                # their runner; optional reference values in references/
 ├── workloads/
 │   ├── config.yaml             # global configuration (live shared state)
 │   ├── config_schema.py        # config validation
