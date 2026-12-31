@@ -22,6 +22,9 @@ docs
 
 data/**/data_full.csv
 data/**/ground_truth
+# 12-29 Cars.Q2 new-ground-truth scaffolding (staged copy + shadow data dir); the adopted GT lives in data/cars/ground_truth/Q2.csv
+data/cars/ground_truth_ngt1229/
+data/cars_ngt1229_shadow/
 
 *.todo
 exp/_seed
@@ -35,4 +38,4 @@ paper/
 revision/
 
 smoke.yaml
-feature_store/
+feature_store*/

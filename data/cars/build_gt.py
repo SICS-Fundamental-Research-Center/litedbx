@@ -36,10 +36,18 @@ engine never sees; GT derives from it or the answers would leak.
 Formulas are the _phase0_cars_19672 census (9/9 parity certified
 2026-11-18). Deterministic, no LLM, no run outputs. Idempotent.
 
+Q2 ground truth (user decision 2026-12-29): ground_truth/Q2.csv is the
+answer regenerated with the SemBench CarsEvaluator at sf=19672 --
+fuel_type == "Electric" & generic_problem == "startup state"
+& detailed_problem == "dead_battery" -- i.e. {car_id 98676}. It replaces
+the official sf_19672 file, which is EMPTY (the retired copy is kept in
+data/cars/archived/Q2.official-empty-sf19672.csv; files/cars/raw_results
+is untouched). This script does not regenerate it either: it checks that
+the adopted file equals the Q2 census and is not the empty official one.
+
 Self-checks against the UNTOUCHED officials (exit 1 on mismatch):
-    census Q1/Q2/Q3/Q6/Q7/Q8/Q9 == official rowsets
-      (Q2 disclosed divergence: official EMPTY vs 1 label-noise car
-       98676 -- official wins, informational)
+    census Q1/Q3/Q6/Q7/Q8/Q9 == official rowsets
+    census Q2 == adopted (regenerated) rowset, != empty official
     mean(2026 - year | Q4__tuple) == Q4.csv scalar
     len(Q5__tuple)               == Q5.csv Automatic count
     union(Q7 branches)           == Q7.csv car_id set
@@ -141,7 +149,10 @@ fails = 0
 # ------------------------------------------- census parity vs officials
 print(f"universe rows: {len(d)}")
 for q in ["Q1", "Q2", "Q3", "Q5", "Q6", "Q7", "Q8", "Q9"]:
-    official = pd.read_csv(OFFICIAL / f"{q}.csv", dtype=str)
+    # Q2 is checked against the adopted (regenerated) GT, not the empty
+    # official sf_19672 file -- see the module docstring
+    official = pd.read_csv((GT if q == "Q2" else OFFICIAL) / f"{q}.csv",
+                           dtype=str)
     if q == "Q5":  # group-by count table
         off = int(official.loc[official.transmission == "Automatic",
                                "count"].iloc[0])
@@ -153,15 +164,20 @@ for q in ["Q1", "Q2", "Q3", "Q5", "Q6", "Q7", "Q8", "Q9"]:
         so, sm = set(official[col].dropna()), set(FORMULAS[q])
         ok = so == sm
         tag = "EQUAL" if ok else "DIFF"
-        # Known divergence (disclosed): official Q2 is EMPTY at sf_19672;
-        # the census finds exactly car 98676, whose complaint text is
-        # about daytime-running lights but carries a dead_battery label
-        # (source label noise). Official GT wins -- informational.
-        if q == "Q2" and not ok and not so and len(sm) == 1:
-            tag = "DIFF (disclosed: official-empty vs 1 label-noise car)"
-            ok = True
-        print(f"{q:3}: official {len(so)} | census {len(sm)} | {tag} | "
-              f"off-only {len(so - sm)} census-only {len(sm - so)}")
+        if q == "Q2":
+            # the official sf_19672 file is EMPTY; the census (two
+            # conditions) and the SemBench evaluator (three conditions)
+            # both find exactly car 98676, whose complaint text is about
+            # daytime-running lights but carries a dead_battery label
+            n_official = len(set(pd.read_csv(OFFICIAL / "Q2.csv", dtype=str)
+                                 .car_id.dropna()))
+            tag += (f" (adopted = SemBench-regenerated GT; official "
+                    f"sf_19672 file: {n_official} cars)")
+            print(f"{q:3}: adopted {len(so)} | census {len(sm)} | {tag} | "
+                  f"adopted-only {len(so - sm)} census-only {len(sm - so)}")
+        else:
+            print(f"{q:3}: official {len(so)} | census {len(sm)} | {tag} | "
+                  f"off-only {len(so - sm)} census-only {len(sm - so)}")
     fails += not ok
 
 # Q4 scalar: AVG(2026 - year | component_class == ENGINE)
@@ -207,12 +223,21 @@ def sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-for name in ["Q1", "Q2", "Q3", "Q6", "Q7", "Q8", "Q9", "Q10"]:
+for name in ["Q1", "Q3", "Q6", "Q7", "Q8", "Q9", "Q10"]:
     mine, official = GT / f"{name}.csv", OFFICIAL / f"{name}.csv"
     ok = mine.exists() and sha(mine) == sha(official)
     print(f"{'SAME ' if ok else 'DIFF '} {name}.csv == official "
           f"({sha(official)[:12]})")
     fails += not ok
+
+# Q2 is the adopted regenerated GT: its content check is the census
+# parity above; here only guard against the empty official being restored
+mine, official = GT / "Q2.csv", OFFICIAL / "Q2.csv"
+ok = mine.exists() and sha(mine) != sha(official)
+print(f"{'ADOPTED ' if ok else 'REVERTED'} Q2.csv != empty official "
+      f"({sha(official)[:12]}): regenerated GT sha "
+      f"{sha(mine)[:12] if mine.exists() else 'MISSING'}")
+fails += not ok
 
 # -------------------------------------------------- write constructed sets
 for name, mine in SETS.items():
