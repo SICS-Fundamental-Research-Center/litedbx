@@ -29,7 +29,8 @@ Self-checks (exit 1 on mismatch): row counts 200/66/266; media_id
 uniqueness + img_/aud_ prefixes; order-join City/StationID/paths equal
 the sf_200 source cells; cross-modality masking; every non-empty path
 exists on disk; no label columns; rebuilt table == current file
-byte-wise (the file is rewritten only on drift, never from a run).
+byte-wise (the file is rewritten only on drift, never from a run; a
+missing file is created on a fresh checkout).
 
 Usage: python3 data/animals/build_dataset.py
 """
@@ -109,7 +110,10 @@ print(f"{'EQUAL' if not missing else 'DIFF '} media files exist on disk"
 cur_path = HERE / "data_full.csv"
 new_csv = ani.to_csv(index=False)
 cur = cur_path.read_text() if cur_path.exists() else None
-if cur != new_csv:
+if cur is None:  # first build on a fresh checkout: nothing to compare with
+    cur_path.write_text(new_csv)
+    print(f"CREATED data_full.csv ({len(ani)} rows)")
+elif cur != new_csv:
     cur_path.write_text(new_csv)
     print(f"REGENERATED data_full.csv ({len(ani)} rows)")
     fails += 1

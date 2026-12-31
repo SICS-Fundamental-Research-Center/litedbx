@@ -41,10 +41,10 @@ source ~/venv/vllm/bin/activate && pip install vllm
 mv .env.example .env   # then fill in your keys
 ```
 
-| Variable | Purpose |
-|----------|---------|
-| `BLSC_API_KEY` / `BLSC_ENDPOINT` | BLSC gateway (remote models) |
-| `DASHSCOPE_API_KEY` / `DASHSCOPE_ENDPOINT` | DashScope (remote models) |
+| Variable                                       | Purpose                      |
+| ---------------------------------------------- | ---------------------------- |
+| `BLSC_API_KEY` / `BLSC_ENDPOINT`           | BLSC gateway (remote models) |
+| `DASHSCOPE_API_KEY` / `DASHSCOPE_ENDPOINT` | DashScope (remote models)    |
 
 ## Serving Local Models
 
@@ -56,35 +56,65 @@ mv .env.example .env   # then fill in your keys
 ./servem.sh help                # full instructions
 ```
 
-| Model | Type | Default Port | GPUs | Max Length |
-|-------|------|--------------|------|------------|
-| `llama3-8b` | Text | 8000 | 0 | 8192 |
-| `qwen3-4b` | Text | 8001 | 1 | 32768 |
-| `qwen3-30b-fp8` | Text | 8004 | 0,1 | 32768 |
-| `qwen3-vl-2b` | Vision | 8006 | 2,3 | 32768 |
-| `qwen3-vl-4b` | Vision | 8007 | 2,3 | 32768 |
-| `qwen3-vl-8b` | Vision | 8002 | 2,3 | 32768 |
-| `llava-v1.6-7b` | Vision | 8003 | 2,3 | 32768 |
-| `qwen3-vl-30b` | Vision | 8005 | 2,3 | 32768 |
-| `qwen3-omni-30b` | Omni (T+V+A) | 8008 | 0-3 | 32768 |
-| `qwen3-omni-30b-awq` | Omni (T+V+A) | 8009 | 2,3 | 32768 |
+| Model                  | Type         | Default Port | GPUs | Max Length |
+| ---------------------- | ------------ | ------------ | ---- | ---------- |
+| `llama3-8b`          | Text         | 8000         | 0    | 8192       |
+| `qwen3-4b`           | Text         | 8001         | 1    | 32768      |
+| `qwen3-30b-fp8`      | Text         | 8004         | 0,1  | 32768      |
+| `qwen3-vl-2b`        | Vision       | 8006         | 2,3  | 32768      |
+| `qwen3-vl-4b`        | Vision       | 8007         | 2,3  | 32768      |
+| `qwen3-vl-8b`        | Vision       | 8002         | 2,3  | 32768      |
+| `llava-v1.6-7b`      | Vision       | 8003         | 2,3  | 32768      |
+| `qwen3-vl-30b`       | Vision       | 8005         | 2,3  | 32768      |
+| `qwen3-omni-30b`     | Omni (T+V+A) | 8008         | 0-3  | 32768      |
+| `qwen3-omni-30b-awq` | Omni (T+V+A) | 8009         | 2,3  | 32768      |
 
 Tensor parallelism is enabled automatically for multi-GPU models; GPU memory utilization is configured per model and ports auto-increment if busy. To add models, edit the configuration arrays at the top of [`servem.sh`](servem.sh).
 
 ## Data Setup
 
-Download the [SemBench](https://sembench.ngrok.io/) `data/` directory into the repo root. Expected layout (plus scale-factor variants such as `movie_sf_16000`, `movie_sf_2000`, `mmqa_sf_25`):
+Two directories are involved:
+
+- **`files/`** — the raw [SemBench](https://sembench.ngrok.io/) material: source tables, media, query specs and official ground truth. It is not tracked; download it from SemBench and unpack it at the repo root (`files/animals`, `files/cars`, …). The cars builder also calls SemBench's own sampler, so it needs the SemBench source tree.
+- **`data/`** — the engine datasets the workloads load. Git tracks the build scripts, each `config.yaml`, and three small base tables (medical; the two of mmqa). Ground truth is never tracked: the `build_gt.py` of each dataset builds all of it from `files/`. Everything else is built from `files/` as well:
 
 ```
 data/
-├── medical/    
-├── movie/                  # full 1.54M sync; official-scale universe at movie_sf_2000/
-├── movie_sf_2000/          # SemBench official scale-2000 universe (data_full + GT)
-├── ecomm_sf_2000/    
-├── animals/    
-├── cars/                   # official scale sf_19672 (GT + per-branch rowsets via build_gt.py)
-└── mmqa/
+├── animals/          # Wildlife, scale 200
+├── cars/             # scale 19,672
+├── ecomm_sf_2000/    # E-Commerce, 2,000 products
+├── medical/          # 11,112 patients
+├── mmqa/             # movie/ and airport/ universes, 200 rows each
+└── movie_sf_2000/    # Movie, scale 2000
 ```
+
+### Building a dataset and its ground truth
+
+Each dataset directory carries the same two scripts. Both are deterministic, need no model or network, and are idempotent: on an already-built dataset they write nothing and end with `RESULT: ALL SELF-CHECKS EQUAL` (exit code 0).
+
+```bash
+python data/<dataset>/build_dataset.py   # base table  -> data_full.csv
+python data/<dataset>/build_gt.py        # ground truth -> ground_truth/
+```
+
+| Script | Builds | What it checks |
+| --- | --- | --- |
+| `build_dataset.py` | `data_full.csv` | row counts, unique ids, no label column leaks into the table, media paths exist on disk; an existing table that differs from the rebuild is rewritten and reported |
+| `build_gt.py` | `ground_truth/` | tuple-level rowsets recomputed from the source labels; the official answer files are byte-copies from `files/<dataset>/raw_results/…` (installed when missing, never regenerated) and are hash-verified |
+
+| Dataset | Steps | Notes |
+| --- | --- | --- |
+| `animals` | `build_dataset.py`, `build_gt.py` | one row per media item; species labels stay out of the base table |
+| `cars` | `build_sf_19672.py`, `build_dataset.py`, `build_gt.py` | SemBench ships cars at full scale only; `build_sf_19672.py` cuts it to the official scale factor 19,672 with SemBench's `scale_down_data` (seed 42). Set `SEMBENCH_ROOT` if SemBench is not at `~/Workspace/SemBench`. `ground_truth/Q2.csv` is the regenerated answer (`98676`), adopted 2026-12-29 |
+| `ecomm_sf_2000` | `build_dataset.py`, `build_gt.py` | 2,000-row sample (seed 42); the ground truth is the official `ground_truth` SQL evaluated on the source table |
+| `medical` | `build_dataset.py`, `build_gt.py` | the base table is tracked; the official `Q1`–`Q10` answer files are installed from `files/medical/raw_results/ground_truth`, the branch rowsets are generated |
+| `mmqa` | `build_dataset.py`, `build_gt.py` | two 200-row universes, both SemBench scale-200 outputs (`lizzy_caplan_text_data`, `tampa_international_airport`). Both tables are tracked; `build_dataset.py` rebuilds them with SemBench's generator (needs the SemBench source tree, like `cars`) and verifies them. The generator places two rows of `airport/data_full.csv` at other `row_id`s (136 and 154) than the tracked table, which the script reports |
+| `movie_sf_2000` | `build_dataset.py`, `build_gt.py` | the aggregate answers of Q3/Q4/Q8 are read from `files/movie/raw_results/ground_truth/` |
+
+Two things to know when rebuilding elsewhere:
+
+- `image_path` of `ecomm_sf_2000` and `audio_path` of `medical` are absolute paths built from the location of the script, so a rebuild under a different path produces that path (and the rebuilt medical table then differs from the tracked one).
+- A fresh clone plus the SemBench `files/` rebuilds all six datasets byte-for-byte (checked 2026-12-31). `data/movie/` is the full 1.54M sync and is not used by the engine.
 
 ## Usage
 
@@ -189,10 +219,10 @@ litedbx/
 
 ### Models
 
-| Regime | Text | Vision | Audio |
-|--------|------|--------|-------|
-| Remote (gateway) | `Qwen3.6-Plus` | `Qwen3.6-Plus` | `Qwen3.8-Omni-Flash` |
-| Local (vLLM) | `Qwen3-30B-A3B-Instruct-2507-FP8` (:8004) | `Qwen3-VL-30B-A3B-Instruct-FP8` (:8005) | `Qwen3-Omni-30B-A3B` (:8008 bf16 / :8009 AWQ) |
+| Regime           | Text                                        | Vision                                    | Audio                                           |
+| ---------------- | ------------------------------------------- | ----------------------------------------- | ----------------------------------------------- |
+| Remote (gateway) | `Qwen3.6-Plus`                            | `Qwen3.6-Plus`                          | `Qwen3.8-Omni-Flash`                          |
+| Local (vLLM)     | `Qwen3-30B-A3B-Instruct-2507-FP8` (:8004) | `Qwen3-VL-30B-A3B-Instruct-FP8` (:8005) | `Qwen3-Omni-30B-A3B` (:8008 bf16 / :8009 AWQ) |
 
 Routing is configured in [`llm/config.yaml`](llm/config.yaml): every modality
 is served by its dedicated front — text :8004, vision :8005, audio omni
@@ -204,28 +234,28 @@ reports — `revision/exp/R1.D5.1/` — for the disclosed deviation.)
 
 Evaluated on [SemBench](https://sembench.ngrok.io/):
 
-| Dataset | Scale Factor | Note |
-|---------|--------------|------|
-| Movie | 2000 | official universe at `data/movie_sf_2000/` |
-| Wildlife | 200 | |
-| E-Commerce | 2000 | SemBench uses 500; LiteDBX uses 2000 |
-| Medical | 11112 | |
-| MMQA | 200 | two universes: `mmqa/movie`, `mmqa/airport` |
-| Cars | 19672 | SemBench default 20,000 (seed 42) yields 19,672 rows |
+| Dataset    | Scale Factor | Note                                            |
+| ---------- | ------------ | ----------------------------------------------- |
+| Movie      | 2000         | official universe at `data/movie_sf_2000/`    |
+| Wildlife   | 200          |                                                 |
+| E-Commerce | 2000         | SemBench uses 500; LiteDBX uses 2000            |
+| Medical    | 11112        |                                                 |
+| MMQA       | 200          | two universes: `mmqa/movie`, `mmqa/airport` |
+| Cars       | 19672        |                                                 |
 
 ### Query Mapping
 
 41 queries in scope. SemBench numbering is authoritative; the
 paper's old per-dataset renumbering is retired.
 
-| SemBench | LiteDBX (repo qid) |
-|----------|---------|
-| Movie.Q1–Q4, Q8 | movie.Q1–Q4, Q8 (Q3 count, Q4 ratio, Q8 group-count added) |
-| Wildlife.Q1–Q10 | animals.Q1–Q10 (Q7 pre-existing; +9 new) |
-| E-Commerce.Q1, Q2, Q3 | ecomm.Q1, Q2, Q13 |
-| MMQA.Q1–Q5 | mmqa.Q3a, Q3f, Q6a, Q6b, Q6c |
-| Medical.Q1–Q9 | medical.Q1–Q9 (+5 new: Q2 audio, Q4 AVG, Q5 count, Q6/Q7 multimodal) |
-| Cars.Q1–Q9 | cars.Q1–Q9 (new dataset) |
+| SemBench              | LiteDBX (repo qid)                                                    |
+| --------------------- | --------------------------------------------------------------------- |
+| Movie.Q1–Q4, Q8      | movie.Q1–Q4, Q8 (Q3 count, Q4 ratio, Q8 group-count added)           |
+| Wildlife.Q1–Q10      | animals.Q1–Q10 (Q7 pre-existing; +9 new)                             |
+| E-Commerce.Q1, Q2, Q3 | ecomm.Q1, Q2, Q13                                                     |
+| MMQA.Q1–Q5           | mmqa.Q3a, Q3f, Q6a, Q6b, Q6c                                          |
+| Medical.Q1–Q9        | medical.Q1–Q9 (+5 new: Q2 audio, Q4 AVG, Q5 count, Q6/Q7 multimodal) |
+| Cars.Q1–Q9           | cars.Q1–Q9 (new dataset)                                             |
 
 ### Evaluation Notes
 

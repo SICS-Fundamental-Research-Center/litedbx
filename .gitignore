@@ -21,6 +21,13 @@ todo
 docs
 
 data/**/data_full.csv
+# the two 200-row tables of mmqa are small enough to track; build_dataset.py
+# rebuilds them with SemBench's generator and verifies them (the airport table
+# differs from today's generator output by two swapped row_ids)
+!data/mmqa/movie/data_full.csv
+!data/mmqa/airport/data_full.csv
+# ground truth is never tracked: every build_gt.py installs the official
+# copies from files/ and generates the rest
 data/**/ground_truth
 # 12-29 Cars.Q2 new-ground-truth scaffolding (staged copy + shadow data dir); the adopted GT lives in data/cars/ground_truth/Q2.csv
 data/cars/ground_truth_ngt1229/

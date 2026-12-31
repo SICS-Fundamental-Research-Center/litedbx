@@ -21,11 +21,17 @@ formerly at data/movie_sf_2000 moved to archived/data/movie_sf_2000
 official dir took the freed name data/movie_sf_2000 for consistency
 with ecomm_sf_2000 / movie_sf_16000 (was: movie_sf2000_official).
 
-Engine/answer GT stays at data/movie/ground_truth (absolute ENGINE_GT in
-workloads/scenarios/movie/_common.py, untouched); this dir carries only
-copies for the driver's parity check. Idempotent; asserts purity.
+Engine/answer GT: workloads/scenarios/movie/_common.py loads the rowset
+GT of the wired queries from this directory's ground_truth/ (ENGINE_GT);
+the aggregate answers Q3/Q4/Q8 come from
+files/movie/raw_results/ground_truth (OFFICIAL_GT). build_gt.py in this
+directory verifies the rowset copies against the officials.
 
-Usage: python3 data/movie_sf_2000/build_data.py
+Renamed from build_data.py on 2026-12-31 (user order) so that every
+dataset names its base-table builder build_dataset.py. Idempotent;
+asserts purity.
+
+Usage: python3 data/movie_sf_2000/build_dataset.py
 """
 from __future__ import annotations
 
@@ -67,11 +73,16 @@ def main() -> int:
     assert "originalScore" not in back.columns, "leak proxy column must be absent"
     assert "reviewState" not in back.columns, "leak alias column must be absent"
     assert len(back) == 2000
-    gt1 = set(pd.read_csv(HERE / "ground_truth/Q1.csv", dtype=str)["reviewId"])
-    q2 = pd.read_csv(SRC / "Reviews.csv", dtype=str)
-    positives = set(q2.loc[q2["scoreSentiment"] == "POSITIVE", "reviewId"])
+    gt1_path = HERE / "ground_truth/Q1.csv"
+    if gt1_path.exists():  # installed by build_gt.py, which runs after this script
+        gt1 = set(pd.read_csv(gt1_path, dtype=str)["reviewId"])
+        q2 = pd.read_csv(SRC / "Reviews.csv", dtype=str)
+        positives = set(q2.loc[q2["scoreSentiment"] == "POSITIVE", "reviewId"])
+        parity = f"Q1-GT==official-positives: {gt1 == positives}"
+    else:
+        parity = "Q1-GT: not built yet (build_gt.py)"
     print(f"rows={len(back)} cols={len(back.columns)} "
-          f"leak-col=absent Q1-GT==official-positives: {gt1 == positives}")
+          f"leak-col=absent {parity}")
     return 0
 
 

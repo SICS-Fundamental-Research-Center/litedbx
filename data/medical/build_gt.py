@@ -2,9 +2,12 @@
 """Per-tuple ground-truth builder for the medical dataset (2026-11-20).
 
 User ruling: the official per-query GT files Q1-Q10.csv in ground_truth/
-are user assets and are NEVER written by this script. What it
-(re)generates is only the tuple-level rowsets the engine layer needs on
-top of them:
+are user assets and are NEVER written by this script. They are not
+tracked in git either (2026-12-31): on a fresh checkout a missing copy
+is INSTALLED verbatim from files/medical/raw_results/ground_truth and
+every copy is hash-verified against it; an existing copy is never
+overwritten. What it (re)generates is only the tuple-level rowsets the
+engine layer needs on top of them:
 
   aggregate queries -- official GT is scalar/group, no rowset exists:
     Q4__tuple.csv  text_sick & text_diagnosis == "acne"        -> 50
@@ -25,6 +28,7 @@ never sees; GT derives from it or the answers would leak. Deterministic
 census, no LLM, no run outputs. Idempotent.
 
 Self-checks against the UNTOUCHED official files (exit 1 on mismatch):
+    Q1-Q10.csv engine copies == officials byte-wise
     mean(age of Q4__tuple)        == Q4.csv scalar   (64.06)
     len(Q5__tuple)                == Q5.csv count    (1)
     union(Q7 branches)            == Q7.csv patient set (7594)
@@ -34,6 +38,8 @@ Usage: python3 data/medical/build_gt.py
 """
 from __future__ import annotations
 
+import hashlib
+import shutil
 import sys
 from pathlib import Path
 
@@ -41,7 +47,22 @@ import pandas as pd
 
 HERE = Path(__file__).resolve().parent
 GT = HERE / "ground_truth"
+OFFICIAL_DIR = HERE.parents[1] / "files/medical/raw_results/ground_truth"
 LABELS = HERE.parents[1] / "files/medical/data/patient_data_with_labels.csv"
+
+fails = 0
+
+# ------------------------------------------------------------- officials
+GT.mkdir(exist_ok=True)
+for i in range(1, 11):
+    mine, official = GT / f"Q{i}.csv", OFFICIAL_DIR / f"Q{i}.csv"
+    if not mine.exists():  # fresh checkout: verbatim copy, never a rewrite
+        shutil.copy(official, mine)
+        print(f"INSTALLED Q{i}.csv <- official")
+    ok = hashlib.sha256(mine.read_bytes()).hexdigest() \
+        == hashlib.sha256(official.read_bytes()).hexdigest()
+    print(f"{'SAME ' if ok else 'DIFF '} Q{i}.csv == official")
+    fails += not ok
 
 # ---------------------------------------------------------------- sources
 base = pd.read_csv(HERE / "data_full.csv", dtype={"patient_id": str},
@@ -110,7 +131,6 @@ CHECKS = [
      q6_mine == set(pd.read_csv(GT / "Q6.csv", dtype=str).patient_id), True),
 ]
 
-fails = 0
 print(f"universe rows: {len(m)}")
 for name, mask in SETS.items():
     print(f"  {name:12s} {mask.fillna(False).sum():6d}")

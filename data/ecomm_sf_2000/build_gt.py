@@ -19,7 +19,8 @@ in place, content-identical when nothing drifted:
              Neck + Striped attributes, season <> Winter             -> 12
 
 Self-checks (exit 1 on mismatch):
-    census-in-universe == current GT file (set-equal, per query)
+    census-in-universe == current GT file (byte-equal, rows in census
+    order; a missing file is installed on a fresh checkout, 2026-12-31)
     disclosed: full-census size vs in-universe size (positive-retention
     property of the sf_2000 sample; currently 7/7, 5/5, 12/12)
 
@@ -80,17 +81,25 @@ print(f"universe rows: {len(universe_ids)}")
 for q, sql in FORMULAS.items():
     full = duckdb.sql(sql.format(p=PARQUET)).df()
     full_ids = set(full.id.astype(str))
-    mine = full_ids & universe_ids
-    cur = set(pd.read_csv(GT / f"{q}.csv", dtype=str).id)
-    ok = mine == cur
+    # census rows in census order, cut to the universe: the byte form the
+    # GT files have carried since 2026-03-16 (build_ground_truth.py)
+    cens = full[full.id.astype(str).isin(universe_ids)]
+    new_csv = cens.to_csv(index=False)
+    path = GT / f"{q}.csv"
+    cur = path.read_text() if path.exists() else None
+    if cur is None:  # fresh checkout: first materialization from the census
+        GT.mkdir(exist_ok=True)
+        path.write_text(new_csv)
+        print(f"   INSTALLED {q}.csv from census")
+        cur = new_csv
+    ok = cur == new_csv
     fails += not ok
-    print(f"{q:3}: full-census {len(full_ids)} | in-universe {len(mine)} | "
-          f"GT file {len(cur)} | "
+    print(f"{q:3}: full-census {len(full_ids)} | in-universe {len(cens)} | "
+          f"GT file {len(set(pd.read_csv(path, dtype=str).id))} | "
           f"{'EQUAL' if ok else 'DIFF'}"
-          f"{' (retained all positives)' if mine == full_ids else ''}")
+          f"{' (retained all positives)' if set(cens.id) == full_ids else ''}")
     if not ok:  # regenerate from the census, never from a run
-        pd.DataFrame({"id": sorted(mine)}).to_csv(
-            GT / f"{q}.csv", index=False)
+        path.write_text(new_csv)
         print(f"   REGENERATED {q}.csv from census")
 print(f"RESULT: {'ALL SELF-CHECKS EQUAL' if fails == 0 else f'{fails} FAILURES'}")
 sys.exit(1 if fails else 0)

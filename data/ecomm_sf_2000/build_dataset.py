@@ -69,5 +69,5 @@ if __name__ == "__main__":
     df_final = df_final.sample(frac=1, random_state=42).reset_index(drop=True)
     print(len(df_core), len(df_rem), len(df_final))
 
-    df_final.to_csv("data_full.csv", index=False)
+    df_final.to_csv(Path(__file__).resolve().parent / "data_full.csv", index=False)
 
