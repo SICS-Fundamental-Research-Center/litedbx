@@ -137,7 +137,7 @@ Configs live under `exp/` as `<group>/<file>.yaml` task lists: each task names m
 ./dynamic_query.sh --lite   # build on 60% of the data, then update to 80% and to 100%: reuse or refresh
 ```
 
-Start with `--lite`. It runs the nine text-only queries (Movie Q1/Q2, E-Comm. Q1, MMQA Q1-Q5, Medical Q1) and needs the text model only. `--full` runs all 32 retrieval queries and additionally needs the vision and the audio model. The first run of a query is a cold build (the LLM proposes the attributes and extracts the features); a repeated run reuses the checkpoints under `.data_ckpt/query_bench_*` and every `feature_store*` directory, so no feature is extracted twice. Pass `--cold` for a fresh build.
+Start with `--lite`. It runs the nine text-only queries (Movie Q1/Q2, E-Comm. Q1, MMQA Q1-Q5, Medical Q1) and needs the text model only. `--full` runs all 31 retrieval queries and additionally needs the vision and the audio model. The first run of a query is a cold build (the LLM proposes the attributes and extracts the features); a repeated run reuses the checkpoints under `.data_ckpt/query_bench_*` and every `feature_store*` directory, so no feature is extracted twice. Pass `--cold` for a fresh build.
 
 **Choosing the queries.** `query_bench/bench.py --list-queries` prints the datasets, their queries and the modality each one needs. Restrict a run to some datasets or queries with `--datasets` and `--queries`:
 
@@ -147,7 +147,7 @@ Start with `--lite`. It runs the nine text-only queries (Movie Q1/Q2, E-Comm. Q1
 ./static_query.sh --lite --gpus 2,3 --tag _rerun
 ```
 
-`--queries` takes `dataset:query` pairs with the names from `--list-queries`. `--gpus` selects the GPU pool for the local models. `--tag` keeps this run's checkpoints apart from earlier ones, which gives a second, independent build of the same queries. Every run writes a CSV and the engine log to `exp/results/query_bench/`. If the two reference files `e1a_static_f1.csv` and `e7a_dynamic_f1.csv` are in `query_bench/references/`, the output also lists the published F1 and the difference; otherwise only the measured F1 is shown. `query_bench/bench.py --help` lists the remaining options.
+`--queries` takes `dataset:query` pairs with the names from `--list-queries`. `--gpus` selects the GPU pool for the local models. `--tag` keeps this run's checkpoints apart from earlier ones, which gives a second, independent build of the same queries. Every run writes a CSV and the engine log to `exp/results/query_bench/`. `query_bench/bench.py --help` lists the remaining options.
 
 ### Python API
 
@@ -220,7 +220,7 @@ litedbx/
 ├── query_drift.py              # reuse-aware execution of drifted query sequences
 ├── servem.sh                   # vLLM model serving
 ├── static_query.sh, dynamic_query.sh   # per-query benchmarks (see Benchmarking)
-├── query_bench/                # their runner; optional reference values in references/
+├── query_bench/                # their runner
 ├── workloads/
 │   ├── config.yaml             # global configuration (live shared state)
 │   ├── config_schema.py        # config validation

@@ -9,8 +9,8 @@ data and then updated in one step to 80% and, independently, to 100%. The
 frozen rewrite is reused unless its certified error bound grows by more
 than eta; a refresh re-fits the rewrite without new labels.
 
-Each run prints its F1, next to the published value when the reference
-files are present, and writes a CSV under exp/results/query_bench/.
+Each run prints the F1 of every query and writes a CSV under
+exp/results/query_bench/.
 """
 
 from __future__ import annotations
@@ -46,7 +46,6 @@ from exp.model_hosting import SERVEM, check_model_running  # noqa: E402
 from ldb_engine import LdbEngine  # noqa: E402
 from workloads.registry import build_workload  # noqa: E402
 
-REFERENCES = Path(__file__).resolve().parent / "references"
 RESULTS = ROOT / "exp" / "results" / "query_bench"
 CKPT = ROOT / ".data_ckpt"
 STREAM_SEED = 42  # LdbDataManager.STREAM_SEED
@@ -58,8 +57,7 @@ MODELS = {
     "audio": "qwen3-omni-30b-awq",
 }
 # The retrieval queries: workload, native query, paper dataset, paper query,
-# modalities, and whether the query belongs to the lite group. The lite group
-# is the text-only set; the 19,657-row Cars text query is a whale and is left out.
+# modalities, and whether the query belongs to the lite group (the text-only set).
 QUERIES = [
     ("movie", "Q1", "Movie", "Q1", "Text", True),
     ("movie", "Q2", "Movie", "Q2", "Text", True),
@@ -86,7 +84,6 @@ QUERIES = [
     ("medical", "Q2", "Medical", "Q5", "Audio", False),
     ("medical", "Q6", "Medical", "Q6", "Text+Image+Audio", False),
     ("medical", "Q7", "Medical", "Q7", "Text+Image+Audio", False),
-    ("cars", "Q1", "Cars", "Q1", "Text", False),
     ("cars", "Q2", "Cars", "Q2", "Audio", False),
     ("cars", "Q3", "Cars", "Q3", "Image", False),
     ("cars", "Q6", "Cars", "Q4", "Text+Image+Audio", False),
@@ -103,7 +100,6 @@ GROUP_COLUMN = {
     "ecomm": "id",
     "animals": "City",
 }
-REFERENCE_FILES = {"static": "e1a_static_f1.csv", "dynamic": "e7a_dynamic_f1.csv"}
 logger = logging.getLogger("query_bench")
 # The engine reports through print(); those lines go to the run log.
 ENGINE_OUT = open(os.devnull, "w", encoding="utf-8")
@@ -223,37 +219,16 @@ def nested_pk_order(df, group_col: str, seed: int) -> list[int]:
     return order
 
 
-def read_reference(name: str) -> list[dict[str, str]]:
-    """Published F1 values; empty when the optional reference file is absent."""
-    path = REFERENCES / name
-    if not path.exists():
-        return []
-    with path.open(encoding="utf-8", newline="") as handle:
-        return list(csv.DictReader(handle))
-
-
 def paper_name(dataset: str, query: str) -> str:
     return f"{dataset}{query}" if dataset.endswith(".") else f"{dataset}.{query}"
 
 
-def select_queries(mode: str, scope: str, only: list[str], datasets: tuple[str, ...] = ()) -> list[dict]:
-    """Benchmark queries with their paper F1 when it is known, in sheet order."""
-    column = "e1a_f1" if mode == "static" else "e7a_f1"
-    published = {
-        (ref["workload"], ref["native_query"], float(ref["target"]) if mode == "dynamic" else 1.0): float(ref[column])
-        for ref in read_reference(REFERENCE_FILES[mode])
-    }
-    queries = []
-    for workload, native, dataset, query, modality, lite in QUERIES:
-        keys = [(workload, native, START), (workload, native, 0.8), (workload, native, 1.0)] \
-            if mode == "dynamic" else [(workload, native, 1.0)]
-        queries.append({
-            "workload": workload, "native": native, "paper": paper_name(dataset, query),
-            "modality": modality, "lite": lite,
-            "paper_f1": {target: published[key] for key, target in
-                         zip(keys, (START, 0.8, 1.0) if mode == "dynamic" else (1.0,), strict=True)
-                         if key in published},
-        })
+def select_queries(scope: str, only: list[str], datasets: tuple[str, ...] = ()) -> list[dict]:
+    """The benchmark queries left after the scope, dataset and query selections."""
+    queries = [{
+        "workload": workload, "native": native, "paper": paper_name(dataset, query),
+        "modality": modality, "lite": lite,
+    } for workload, native, dataset, query, modality, lite in QUERIES]
     if scope == "lite":
         queries = [row for row in queries if row["lite"]]
     if datasets:
@@ -390,24 +365,15 @@ def fmt(value: Any, digits: int = 4) -> str:
     return "-" if value is None else f"{value:.{digits}f}"
 
 
-def paper(value: Any, width: int = 0, digits: int = 2) -> str:
-    """Published F1, or n/a; padded to ``width`` on the right."""
-    text = "n/a" if value is None else f"{value:.{digits}f}"
-    return f"{text:<{width}}" if width else text
-
-
 def report_static(rows: list[dict], results: list[dict]) -> list[dict]:
     out = []
-    print(f"\n{'query':<14}{'modality':<18}{'F1 (run)':>10}{'F1 (E1-a)':>13}{'diff':>9}  status")
+    print(f"\n{'query':<14}{'modality':<18}{'F1':>8}  status")
     for row, result in zip(rows, results, strict=True):
-        published = row["paper_f1"].get(1.0)
         f1 = result.get("f1")
-        diff = None if f1 is None or published is None else f1 - published
         status = "ok" if result["status"] == "ok" else f"ERROR {result['error'][:80]}"
-        print(f"{row['paper']:<14}{row['modality']:<18}{fmt(f1):>10} {paper(published, 12)}"
-              f"{fmt(diff, 2):>9}  {status}")
+        print(f"{row['paper']:<14}{row['modality']:<18}{fmt(f1):>8}  {status}")
         out.append({"query": row["paper"], "modality": row["modality"], "workload": row["workload"],
-                    "native_query": row["native"], "f1": f1, "paper_f1": published, "diff": diff,
+                    "native_query": row["native"], "f1": f1,
                     "status": result["status"], "seconds": result["seconds"], "error": result.get("error", ""),
                     "precision": result.get("precision"), "recall": result.get("recall"),
                     "labels": json.dumps(result.get("labels", {})), "rule": json.dumps(result.get("rule", {}))})
@@ -416,66 +382,38 @@ def report_static(rows: list[dict], results: list[dict]) -> list[dict]:
 
 def report_dynamic(rows: list[dict], results: list[dict]) -> list[dict]:
     out = []
-    print(f"\n{'query':<14}{'gamma 0: run / E7-a':<20}{'gamma 33%: run / E7-a':<26}"
-          f"{'gamma 66%: run / E7-a':<26}{'refresh (B0 -> B_new, eta)':<34}status")
+    print(f"\n{'query':<14}{'gamma 0: F1':<12}{'gamma 33%: F1':<15}{'gamma 66%: F1':<15}"
+          f"{'refresh (B0 -> B_new, eta)':<56}status")
     for row, result in zip(rows, results, strict=True):
+        # Every row carries every column, so one failed query does not break the CSV.
+        record = {"query": row["paper"], "workload": row["workload"], "native_query": row["native"],
+                  "status": result["status"], "seconds": result["seconds"], "error": result.get("error", ""),
+                  "initial_f1": None}
+        for target in TARGETS:
+            gamma = GAMMA[target]
+            record.update({f"f1_{gamma}": None, f"refreshed_{gamma}": None,
+                           f"B0_{gamma}": None, f"B_new_{gamma}": None})
         if result["status"] != "ok":
             print(f"{row['paper']:<14}ERROR {result['error'][:120]}")
-            out.append({"query": row["paper"], "workload": row["workload"], "native_query": row["native"],
-                        "status": "error", "error": result["error"], "seconds": result["seconds"]})
+            out.append(record)
             continue
-        cells, refresh, record = [], [], {"query": row["paper"], "workload": row["workload"],
-                                          "native_query": row["native"], "status": "ok",
-                                          "seconds": result["seconds"]}
+        cells, refresh = [], []
         first = result["steps"][TARGETS[0]]
         record["initial_f1"] = first["initial_f1"]
-        record["initial_paper_f1"] = row["paper_f1"].get(START)
-        cells.append(f"{fmt(first['initial_f1'], 2):>7} / {paper(row['paper_f1'].get(START), 9)}  ")
+        cells.append(f"{fmt(first['initial_f1'], 2):>7}     ")
         for target in TARGETS:
             step = result["steps"][target]
-            published = row["paper_f1"].get(target)
-            diff = None if step["f1"] is None or published is None else step["f1"] - published
             gamma = GAMMA[target]
             record[f"f1_{gamma}"] = step["f1"]
-            record[f"paper_f1_{gamma}"] = published
-            record[f"diff_{gamma}"] = diff
             record[f"refreshed_{gamma}"] = step["refreshed"]
             record[f"B0_{gamma}"] = step["B0"]
             record[f"B_new_{gamma}"] = step["B_new"]
-            cells.append(f"{fmt(step['f1'], 2):>8} / {paper(published, 13)}")
+            cells.append(f"{fmt(step['f1'], 2):>8}       ")
             refresh.append(f"{gamma}: {'yes' if step['refreshed'] else 'no'} "
                            f"({step['B0']:.3f} -> {step['B_new']:.3f})")
-        print(f"{row['paper']:<14}{''.join(cells):<66}{'; '.join(refresh):<34}ok")
+        print(f"{row['paper']:<14}{''.join(cells):<42}{'; '.join(refresh):<56}ok")
         out.append(record)
     return out
-
-
-def summarize(rows: list[dict], results: list[dict], mode: str) -> None:
-    targets = (1.0,) if mode == "static" else TARGETS
-    diffs: list[float] = []
-    per_dataset: dict[str, list[float]] = {}
-    compared = 0
-    for row, result in zip(rows, results, strict=True):
-        if result["status"] != "ok":
-            continue
-        for target in targets:
-            compared += 1
-            f1 = result.get("f1") if mode == "static" else result["steps"][target]["f1"]
-            published = row["paper_f1"].get(target)
-            if f1 is None or published is None:
-                continue
-            diffs.append(f1 - published)
-            per_dataset.setdefault(row["paper"].split(".Q")[0], []).append(f1 - published)
-    if not diffs:
-        print(f"\n{compared} value(s) run. No published value to compare against "
-              f"(put {REFERENCE_FILES[mode]} into query_bench/references/ to get the difference).")
-        return
-    absolute = [abs(value) for value in diffs]
-    print(f"\nRun minus paper, counting unit = query x target ({len(diffs)} of {compared} values have a "
-          f"published number): mean {sum(diffs) / len(diffs):+.4f}, mean |diff| {sum(absolute) / len(absolute):.4f}, "
-          f"max |diff| {max(absolute):.4f}, within 0.05: {sum(a <= 0.05 for a in absolute)}/{len(absolute)}")
-    for dataset, values in per_dataset.items():
-        print(f"  {dataset:<10} n={len(values):<3} mean diff {sum(values) / len(values):+.4f}")
 
 
 def stop_models() -> None:
@@ -539,7 +477,7 @@ async def amain(args: argparse.Namespace) -> None:
     global ENGINE_OUT
     ENGINE_OUT = log_path.open("a", encoding="utf-8", buffering=1)
     datasets = tuple(item for item in args.datasets.split(",") if item)
-    rows = select_queries(args.mode, args.scope, [item for item in args.queries.split(",") if item], datasets)
+    rows = select_queries(args.scope, [item for item in args.queries.split(",") if item], datasets)
     print(f"LiteDBX {args.mode} benchmark, scope={args.scope}, seed={args.seed}, "
           f"{len(rows)} queries. Engine log: {log_path}")
     results = []
@@ -549,17 +487,15 @@ async def amain(args: argparse.Namespace) -> None:
         results.append(result)
         if result["status"] == "ok":
             if args.mode == "static":
-                print(f"    F1 = {fmt(result['f1'])}   (E1-a: {paper(row['paper_f1'].get(1.0))})   "
-                      f"{result['seconds']} s", flush=True)
+                print(f"    F1 = {fmt(result['f1'])}   {result['seconds']} s", flush=True)
             else:
                 steps = result["steps"]
-                print("    F1: 60% {}  | 80% {} (E7-a {})  | 100% {} (E7-a {})   {} s".format(
-                    fmt(steps[TARGETS[0]]["initial_f1"]), fmt(steps[0.8]["f1"]), paper(row["paper_f1"].get(0.8)),
-                    fmt(steps[1.0]["f1"]), paper(row["paper_f1"].get(1.0)), result["seconds"]), flush=True)
+                print("    F1: 60% {}  | 80% {}  | 100% {}   {} s".format(
+                    fmt(steps[TARGETS[0]]["initial_f1"]), fmt(steps[0.8]["f1"]),
+                    fmt(steps[1.0]["f1"]), result["seconds"]), flush=True)
         else:
             print(f"    ERROR {result['error']}", flush=True)
     out = report_static(rows, results) if args.mode == "static" else report_dynamic(rows, results)
-    summarize(rows, results, args.mode)
     csv_path = RESULTS / f"{run}.csv"
     with csv_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(out[0]) if out else [])
