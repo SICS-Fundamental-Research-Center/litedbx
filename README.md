@@ -1,6 +1,8 @@
 # LiteDBX
 
-A lightweight query engine for multi-modal data with LLM-based feature extraction and query translation, with provable error certificates.
+This is the repository for the code and [full-version paper](litedbx_full.pdf) of LiteDBX.
+
+LiteDBX is a lightweight query engine for multi-modal data with LLM-based feature extraction and query translation, with provable error certificates.
 
 ## Features
 
@@ -97,19 +99,19 @@ python data/<dataset>/build_dataset.py   # base table  -> data_full.csv
 python data/<dataset>/build_gt.py        # ground truth -> ground_truth/
 ```
 
-| Script | Builds | What it checks |
-| --- | --- | --- |
-| `build_dataset.py` | `data_full.csv` | row counts, unique ids, no label column leaks into the table, media paths exist on disk; an existing table that differs from the rebuild is rewritten and reported |
-| `build_gt.py` | `ground_truth/` | tuple-level rowsets recomputed from the source labels; the official answer files are byte-copies from `files/<dataset>/raw_results/…` (installed when missing, never regenerated) and are hash-verified |
+| Script               | Builds            | What it checks                                                                                                                                                                                             |
+| -------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `build_dataset.py` | `data_full.csv` | row counts, unique ids, no label column leaks into the table, media paths exist on disk; an existing table that differs from the rebuild is rewritten and reported                                         |
+| `build_gt.py`      | `ground_truth/` | tuple-level rowsets recomputed from the source labels; the official answer files are byte-copies from `files/<dataset>/raw_results/…` (installed when missing, never regenerated) and are hash-verified |
 
-| Dataset | Steps | Notes |
-| --- | --- | --- |
-| `animals` | `build_dataset.py`, `build_gt.py` | one row per media item; species labels stay out of the base table |
-| `cars` | `build_sf_19672.py`, `build_dataset.py`, `build_gt.py` | SemBench ships cars at full scale only; `build_sf_19672.py` cuts it to the official scale factor 19,672 with SemBench's `scale_down_data` (seed 42). Set `SEMBENCH_ROOT` if SemBench is not at `~/Workspace/SemBench`. `ground_truth/Q2.csv` is the regenerated answer (`98676`), adopted 2026-12-29 |
-| `ecomm_sf_2000` | `build_dataset.py`, `build_gt.py` | 2,000-row sample (seed 42); the ground truth is the official `ground_truth` SQL evaluated on the source table |
-| `medical` | `build_dataset.py`, `build_gt.py` | the base table is tracked; the official `Q1`–`Q10` answer files are installed from `files/medical/raw_results/ground_truth`, the branch rowsets are generated |
-| `mmqa` | `build_dataset.py`, `build_gt.py` | two 200-row universes, both SemBench scale-200 outputs (`lizzy_caplan_text_data`, `tampa_international_airport`). Both tables are tracked; `build_dataset.py` rebuilds them with SemBench's generator (needs the SemBench source tree, like `cars`) and verifies them. The generator places two rows of `airport/data_full.csv` at other `row_id`s (136 and 154) than the tracked table, which the script reports |
-| `movie_sf_2000` | `build_dataset.py`, `build_gt.py` | the aggregate answers of Q3/Q4/Q8 are read from `files/movie/raw_results/ground_truth/` |
+| Dataset           | Steps                                                        | Notes                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ----------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `animals`       | `build_dataset.py`, `build_gt.py`                        | one row per media item; species labels stay out of the base table                                                                                                                                                                                                                                                                                                                                                             |
+| `cars`          | `build_sf_19672.py`, `build_dataset.py`, `build_gt.py` | SemBench ships cars at full scale only; `build_sf_19672.py` cuts it to the official scale factor 19,672 with SemBench's `scale_down_data` (seed 42). Set `SEMBENCH_ROOT` if SemBench is not at `~/Workspace/SemBench`. `ground_truth/Q2.csv` is the regenerated answer (`98676`), adopted 2026-12-29                                                                                                              |
+| `ecomm_sf_2000` | `build_dataset.py`, `build_gt.py`                        | 2,000-row sample (seed 42); the ground truth is the official `ground_truth` SQL evaluated on the source table                                                                                                                                                                                                                                                                                                               |
+| `medical`       | `build_dataset.py`, `build_gt.py`                        | the base table is tracked; the official `Q1`–`Q10` answer files are installed from `files/medical/raw_results/ground_truth`, the branch rowsets are generated                                                                                                                                                                                                                                                          |
+| `mmqa`          | `build_dataset.py`, `build_gt.py`                        | two 200-row universes, both SemBench scale-200 outputs (`lizzy_caplan_text_data`, `tampa_international_airport`). Both tables are tracked; `build_dataset.py` rebuilds them with SemBench's generator (needs the SemBench source tree, like `cars`) and verifies them. The generator places two rows of `airport/data_full.csv` at other `row_id`s (136 and 154) than the tracked table, which the script reports |
+| `movie_sf_2000` | `build_dataset.py`, `build_gt.py`                        | the aggregate answers of Q3/Q4/Q8 are read from `files/movie/raw_results/ground_truth/`                                                                                                                                                                                                                                                                                                                                     |
 
 Two things to know when rebuilding elsewhere:
 
